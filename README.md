@@ -4,7 +4,7 @@
 
 asplanned limits the credentials used for `terraform apply` (or `tofu apply`) to the changes in the reviewed plan. Anything the plan didn't mention gets AccessDenied, even if a provider tries it.
 
-> **Status: early development.** `asplanned policy` and `asplanned exec` work for 7 AWS resource types, but haven't yet been tested on a real apply. Don't use it in production. v0.1 is planned for January 2027.
+> **Status: early development.** `asplanned policy` and `asplanned exec` work for 7 AWS resource types. A real apply and destroy of a 7-resource stack have run through `exec`, and in the same run an attempt to create an IAM user and an unplanned queue both got AccessDenied. Don't use it in production yet. v0.1 is planned for January 2027.
 
 ## Try it
 
