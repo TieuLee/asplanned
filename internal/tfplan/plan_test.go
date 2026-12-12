@@ -1,0 +1,63 @@
+package tfplan
+
+import (
+	"strings"
+	"testing"
+)
+
+const refPlan = `{"format_version":"1.2",
+ "resource_changes":[
+  {"address":"module.app.aws_s3_bucket.b","module_address":"module.app","mode":"managed","type":"aws_s3_bucket","name":"b",
+   "change":{"actions":["create"],"after":{"bucket":"my-bucket"},"after_unknown":{"id":true}}},
+  {"address":"module.app.aws_s3_bucket_versioning.v","module_address":"module.app","mode":"managed","type":"aws_s3_bucket_versioning","name":"v",
+   "change":{"actions":["create"],"after":{},"after_unknown":{"bucket":true}}},
+  {"address":"aws_sqs_queue.q[0]","mode":"managed","type":"aws_sqs_queue","name":"q","index":0,"change":{"actions":["create"],"after":{"name":"a"}}},
+  {"address":"aws_sqs_queue.q[1]","mode":"managed","type":"aws_sqs_queue","name":"q","index":1,"change":{"actions":["create"],"after":{"name":"b"}}},
+  {"address":"aws_sns_topic.t","mode":"managed","type":"aws_sns_topic","name":"t","change":{"actions":["create"],"after":{},"after_unknown":{"name":true}}}
+ ],
+ "configuration":{"root_module":{
+  "resources":[{"address":"aws_sns_topic.t","expressions":{"name":{"references":["aws_sqs_queue.q.name","aws_sqs_queue.q"]}}}],
+  "module_calls":{"app":{"module":{"resources":[
+   {"address":"aws_s3_bucket_versioning.v","expressions":{"bucket":{"references":["aws_s3_bucket.b.id","aws_s3_bucket.b"]}}}]}}}}}}`
+
+var ids = map[string]string{"aws_s3_bucket": "bucket"}
+
+func parse(t *testing.T) *Plan {
+	p, err := Parse(strings.NewReader(refPlan))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func TestResolveFollowsIDReferenceInModule(t *testing.T) {
+	p := parse(t)
+	v, ok := p.Resolve(p.ResourceChanges[1], OpCreate, "bucket", ids)
+	if !ok || v != "my-bucket" {
+		t.Errorf("got %q %v", v, ok)
+	}
+}
+
+func TestResolveRefusesAmbiguousInstances(t *testing.T) {
+	p := parse(t)
+	if v, ok := p.Resolve(p.ResourceChanges[4], OpCreate, "name", ids); ok {
+		t.Errorf("want unresolved for counted resource, got %q", v)
+	}
+}
+
+func TestOpsAndUnknown(t *testing.T) {
+	c := Change{Actions: []string{"delete", "create"}}
+	if ops := c.Ops(); len(ops) != 2 || ops[0] != OpDelete || ops[1] != OpCreate {
+		t.Errorf("ops %v", ops)
+	}
+	rc := ResourceChange{Change: Change{After: map[string]any{"name": "x"}, AfterUnknown: map[string]any{"name": true}}}
+	if _, ok := rc.Value(OpCreate, "name"); ok {
+		t.Error("unknown value should not be returned")
+	}
+}
+
+func TestStripIndexes(t *testing.T) {
+	if got := stripIndexes(`module.a["x.y"].module.b[0]`); got != "module.a.module.b" {
+		t.Errorf("got %q", got)
+	}
+}

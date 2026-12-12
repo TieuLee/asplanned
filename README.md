@@ -4,7 +4,25 @@
 
 asplanned limits the credentials used for `terraform apply` (or `tofu apply`) to the changes in the reviewed plan. Anything the plan didn't mention gets AccessDenied, even if a provider tries it.
 
-> **Status: design stage.** There is no code to install yet. This README describes the design and what early experiments showed. v0.1 is planned for January 2027.
+> **Status: early development.** `asplanned policy` and `asplanned exec` work for 7 AWS resource types, but haven't yet been tested on a real apply. Don't use it in production. v0.1 is planned for January 2027.
+
+## Try it
+
+```bash
+go install github.com/geek0ps/asplanned/cmd/asplanned@latest
+
+terraform plan -out=plan.tfplan
+
+# See the session policy the plan needs
+terraform show -json plan.tfplan > plan.json
+asplanned policy --region eu-west-1 --account 111122223333 plan.json
+
+# Apply with credentials limited to the plan
+asplanned exec --role arn:aws:iam::111122223333:role/apply --plan plan.tfplan --region eu-west-1 \
+  -- terraform apply plan.tfplan
+```
+
+Supported resource types (`asplanned types`): `aws_s3_bucket`, `aws_s3_bucket_versioning`, `aws_sqs_queue`, `aws_sns_topic`, `aws_cloudwatch_log_group`, `aws_iam_role`, `aws_iam_role_policy`. Anything else stops the run.
 
 ## The problem
 
@@ -26,7 +44,7 @@ This isn't theoretical. In September 2026 malicious look-alike providers were pu
 ## How it works
 
 1. `terraform plan -out=plan.tfplan`
-2. asplanned reads the plan as JSON and works out the API actions and resource ARNs each change needs, including delete actions.
+2. asplanned reads the plan as JSON (running `terraform show -json` with no credentials, because it starts provider code) and works out the API actions and resource ARNs each change needs, including delete actions. It follows references between resources created in the same plan, such as `bucket = aws_s3_bucket.b.id`.
 3. It assumes the apply role with an STS session policy that allows only those writes, plus read-only access.
 4. It starts Terraform with a clean environment: only the narrowed credentials. It removes AWS profiles, credential files, web identity token files and GitHub OIDC request variables, so a provider can't find broader credentials. On EC2 runners, the instance metadata service must also be unreachable from the job.
 5. `terraform apply plan.tfplan` runs. Anything outside the plan fails.

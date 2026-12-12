@@ -1,0 +1,635 @@
+{
+ "format_version": "1.2",
+ "terraform_version": "1.9.8",
+ "planned_values": {
+  "root_module": {
+   "resources": [
+    {
+     "address": "aws_cloudwatch_log_group.l",
+     "mode": "managed",
+     "type": "aws_cloudwatch_log_group",
+     "name": "l",
+     "provider_name": "registry.terraform.io/hashicorp/aws",
+     "schema_version": 0,
+     "values": {
+      "kms_key_id": null,
+      "name": "/asplanned/fixture",
+      "region": "eu-west-1",
+      "retention_in_days": 1,
+      "skip_destroy": false,
+      "tags": null
+     },
+     "sensitive_values": {
+      "tags_all": {}
+     }
+    },
+    {
+     "address": "aws_iam_role.r",
+     "mode": "managed",
+     "type": "aws_iam_role",
+     "name": "r",
+     "provider_name": "registry.terraform.io/hashicorp/aws",
+     "schema_version": 0,
+     "values": {
+      "assume_role_policy": "{\"Statement\":[{\"Action\":\"sts:AssumeRole\",\"Effect\":\"Allow\",\"Principal\":{\"Service\":\"lambda.amazonaws.com\"}}],\"Version\":\"2012-10-17\"}",
+      "description": null,
+      "force_detach_policies": false,
+      "max_session_duration": 3600,
+      "name": "asplanned-fixture-role",
+      "path": "/",
+      "permissions_boundary": null,
+      "tags": null
+     },
+     "sensitive_values": {
+      "inline_policy": [],
+      "managed_policy_arns": [],
+      "tags_all": {}
+     }
+    },
+    {
+     "address": "aws_iam_role_policy.r",
+     "mode": "managed",
+     "type": "aws_iam_role_policy",
+     "name": "r",
+     "provider_name": "registry.terraform.io/hashicorp/aws",
+     "schema_version": 0,
+     "values": {
+      "name": "read-queue"
+     },
+     "sensitive_values": {}
+    },
+    {
+     "address": "aws_s3_bucket.b",
+     "mode": "managed",
+     "type": "aws_s3_bucket",
+     "name": "b",
+     "provider_name": "registry.terraform.io/hashicorp/aws",
+     "schema_version": 0,
+     "values": {
+      "bucket": "asplanned-fixture-bucket",
+      "force_destroy": true,
+      "region": "eu-west-1",
+      "tags": null,
+      "timeouts": null
+     },
+     "sensitive_values": {
+      "cors_rule": [],
+      "grant": [],
+      "lifecycle_rule": [],
+      "logging": [],
+      "object_lock_configuration": [],
+      "replication_configuration": [],
+      "server_side_encryption_configuration": [],
+      "tags_all": {},
+      "versioning": [],
+      "website": []
+     }
+    },
+    {
+     "address": "aws_s3_bucket_versioning.b",
+     "mode": "managed",
+     "type": "aws_s3_bucket_versioning",
+     "name": "b",
+     "provider_name": "registry.terraform.io/hashicorp/aws",
+     "schema_version": 0,
+     "values": {
+      "expected_bucket_owner": null,
+      "mfa": null,
+      "region": "eu-west-1",
+      "versioning_configuration": [
+       {
+        "status": "Enabled"
+       }
+      ]
+     },
+     "sensitive_values": {
+      "versioning_configuration": [
+       {}
+      ]
+     }
+    },
+    {
+     "address": "aws_sns_topic.t",
+     "mode": "managed",
+     "type": "aws_sns_topic",
+     "name": "t",
+     "provider_name": "registry.terraform.io/hashicorp/aws",
+     "schema_version": 0,
+     "values": {
+      "application_failure_feedback_role_arn": null,
+      "application_success_feedback_role_arn": null,
+      "application_success_feedback_sample_rate": null,
+      "archive_policy": null,
+      "content_based_deduplication": false,
+      "delivery_policy": null,
+      "display_name": null,
+      "fifo_topic": false,
+      "firehose_failure_feedback_role_arn": null,
+      "firehose_success_feedback_role_arn": null,
+      "firehose_success_feedback_sample_rate": null,
+      "http_failure_feedback_role_arn": null,
+      "http_success_feedback_role_arn": null,
+      "http_success_feedback_sample_rate": null,
+      "kms_master_key_id": null,
+      "lambda_failure_feedback_role_arn": null,
+      "lambda_success_feedback_role_arn": null,
+      "lambda_success_feedback_sample_rate": null,
+      "name": "asplanned-fixture-topic",
+      "region": "eu-west-1",
+      "sqs_failure_feedback_role_arn": null,
+      "sqs_success_feedback_role_arn": null,
+      "sqs_success_feedback_sample_rate": null,
+      "tags": null
+     },
+     "sensitive_values": {
+      "tags_all": {}
+     }
+    },
+    {
+     "address": "aws_sqs_queue.q",
+     "mode": "managed",
+     "type": "aws_sqs_queue",
+     "name": "q",
+     "provider_name": "registry.terraform.io/hashicorp/aws",
+     "schema_version": 0,
+     "values": {
+      "content_based_deduplication": false,
+      "delay_seconds": 0,
+      "fifo_queue": false,
+      "kms_master_key_id": null,
+      "max_message_size": 262144,
+      "message_retention_seconds": 345600,
+      "name": "asplanned-fixture-queue",
+      "receive_wait_time_seconds": 0,
+      "region": "eu-west-1",
+      "tags": null,
+      "timeouts": null,
+      "visibility_timeout_seconds": 30
+     },
+     "sensitive_values": {
+      "tags_all": {}
+     }
+    }
+   ]
+  }
+ },
+ "resource_changes": [
+  {
+   "address": "aws_cloudwatch_log_group.l",
+   "mode": "managed",
+   "type": "aws_cloudwatch_log_group",
+   "name": "l",
+   "provider_name": "registry.terraform.io/hashicorp/aws",
+   "change": {
+    "actions": [
+     "create"
+    ],
+    "before": null,
+    "after": {
+     "kms_key_id": null,
+     "name": "/asplanned/fixture",
+     "region": "eu-west-1",
+     "retention_in_days": 1,
+     "skip_destroy": false,
+     "tags": null
+    },
+    "after_unknown": {
+     "arn": true,
+     "deletion_protection_enabled": true,
+     "id": true,
+     "log_group_class": true,
+     "name_prefix": true,
+     "tags_all": true
+    },
+    "before_sensitive": false,
+    "after_sensitive": {
+     "tags_all": {}
+    }
+   }
+  },
+  {
+   "address": "aws_iam_role.r",
+   "mode": "managed",
+   "type": "aws_iam_role",
+   "name": "r",
+   "provider_name": "registry.terraform.io/hashicorp/aws",
+   "change": {
+    "actions": [
+     "create"
+    ],
+    "before": null,
+    "after": {
+     "assume_role_policy": "{\"Statement\":[{\"Action\":\"sts:AssumeRole\",\"Effect\":\"Allow\",\"Principal\":{\"Service\":\"lambda.amazonaws.com\"}}],\"Version\":\"2012-10-17\"}",
+     "description": null,
+     "force_detach_policies": false,
+     "max_session_duration": 3600,
+     "name": "asplanned-fixture-role",
+     "path": "/",
+     "permissions_boundary": null,
+     "tags": null
+    },
+    "after_unknown": {
+     "arn": true,
+     "create_date": true,
+     "id": true,
+     "inline_policy": true,
+     "managed_policy_arns": true,
+     "name_prefix": true,
+     "tags_all": true,
+     "unique_id": true
+    },
+    "before_sensitive": false,
+    "after_sensitive": {
+     "inline_policy": [],
+     "managed_policy_arns": [],
+     "tags_all": {}
+    }
+   }
+  },
+  {
+   "address": "aws_iam_role_policy.r",
+   "mode": "managed",
+   "type": "aws_iam_role_policy",
+   "name": "r",
+   "provider_name": "registry.terraform.io/hashicorp/aws",
+   "change": {
+    "actions": [
+     "create"
+    ],
+    "before": null,
+    "after": {
+     "name": "read-queue"
+    },
+    "after_unknown": {
+     "id": true,
+     "name_prefix": true,
+     "policy": true,
+     "role": true
+    },
+    "before_sensitive": false,
+    "after_sensitive": {}
+   }
+  },
+  {
+   "address": "aws_s3_bucket.b",
+   "mode": "managed",
+   "type": "aws_s3_bucket",
+   "name": "b",
+   "provider_name": "registry.terraform.io/hashicorp/aws",
+   "change": {
+    "actions": [
+     "create"
+    ],
+    "before": null,
+    "after": {
+     "bucket": "asplanned-fixture-bucket",
+     "force_destroy": true,
+     "region": "eu-west-1",
+     "tags": null,
+     "timeouts": null
+    },
+    "after_unknown": {
+     "acceleration_status": true,
+     "acl": true,
+     "arn": true,
+     "bucket_domain_name": true,
+     "bucket_namespace": true,
+     "bucket_prefix": true,
+     "bucket_region": true,
+     "bucket_regional_domain_name": true,
+     "cors_rule": true,
+     "grant": true,
+     "hosted_zone_id": true,
+     "id": true,
+     "lifecycle_rule": true,
+     "logging": true,
+     "object_lock_configuration": true,
+     "object_lock_enabled": true,
+     "policy": true,
+     "replication_configuration": true,
+     "request_payer": true,
+     "server_side_encryption_configuration": true,
+     "tags_all": true,
+     "versioning": true,
+     "website": true,
+     "website_domain": true,
+     "website_endpoint": true
+    },
+    "before_sensitive": false,
+    "after_sensitive": {
+     "cors_rule": [],
+     "grant": [],
+     "lifecycle_rule": [],
+     "logging": [],
+     "object_lock_configuration": [],
+     "replication_configuration": [],
+     "server_side_encryption_configuration": [],
+     "tags_all": {},
+     "versioning": [],
+     "website": []
+    }
+   }
+  },
+  {
+   "address": "aws_s3_bucket_versioning.b",
+   "mode": "managed",
+   "type": "aws_s3_bucket_versioning",
+   "name": "b",
+   "provider_name": "registry.terraform.io/hashicorp/aws",
+   "change": {
+    "actions": [
+     "create"
+    ],
+    "before": null,
+    "after": {
+     "expected_bucket_owner": null,
+     "mfa": null,
+     "region": "eu-west-1",
+     "versioning_configuration": [
+      {
+       "status": "Enabled"
+      }
+     ]
+    },
+    "after_unknown": {
+     "bucket": true,
+     "id": true,
+     "versioning_configuration": [
+      {
+       "mfa_delete": true
+      }
+     ]
+    },
+    "before_sensitive": false,
+    "after_sensitive": {
+     "versioning_configuration": [
+      {}
+     ]
+    }
+   }
+  },
+  {
+   "address": "aws_sns_topic.t",
+   "mode": "managed",
+   "type": "aws_sns_topic",
+   "name": "t",
+   "provider_name": "registry.terraform.io/hashicorp/aws",
+   "change": {
+    "actions": [
+     "create"
+    ],
+    "before": null,
+    "after": {
+     "application_failure_feedback_role_arn": null,
+     "application_success_feedback_role_arn": null,
+     "application_success_feedback_sample_rate": null,
+     "archive_policy": null,
+     "content_based_deduplication": false,
+     "delivery_policy": null,
+     "display_name": null,
+     "fifo_topic": false,
+     "firehose_failure_feedback_role_arn": null,
+     "firehose_success_feedback_role_arn": null,
+     "firehose_success_feedback_sample_rate": null,
+     "http_failure_feedback_role_arn": null,
+     "http_success_feedback_role_arn": null,
+     "http_success_feedback_sample_rate": null,
+     "kms_master_key_id": null,
+     "lambda_failure_feedback_role_arn": null,
+     "lambda_success_feedback_role_arn": null,
+     "lambda_success_feedback_sample_rate": null,
+     "name": "asplanned-fixture-topic",
+     "region": "eu-west-1",
+     "sqs_failure_feedback_role_arn": null,
+     "sqs_success_feedback_role_arn": null,
+     "sqs_success_feedback_sample_rate": null,
+     "tags": null
+    },
+    "after_unknown": {
+     "arn": true,
+     "beginning_archive_time": true,
+     "fifo_throughput_scope": true,
+     "id": true,
+     "maximum_message_size": true,
+     "name_prefix": true,
+     "owner": true,
+     "policy": true,
+     "signature_version": true,
+     "tags_all": true,
+     "tracing_config": true
+    },
+    "before_sensitive": false,
+    "after_sensitive": {
+     "tags_all": {}
+    }
+   }
+  },
+  {
+   "address": "aws_sqs_queue.q",
+   "mode": "managed",
+   "type": "aws_sqs_queue",
+   "name": "q",
+   "provider_name": "registry.terraform.io/hashicorp/aws",
+   "change": {
+    "actions": [
+     "create"
+    ],
+    "before": null,
+    "after": {
+     "content_based_deduplication": false,
+     "delay_seconds": 0,
+     "fifo_queue": false,
+     "kms_master_key_id": null,
+     "max_message_size": 262144,
+     "message_retention_seconds": 345600,
+     "name": "asplanned-fixture-queue",
+     "receive_wait_time_seconds": 0,
+     "region": "eu-west-1",
+     "tags": null,
+     "timeouts": null,
+     "visibility_timeout_seconds": 30
+    },
+    "after_unknown": {
+     "arn": true,
+     "deduplication_scope": true,
+     "fifo_throughput_limit": true,
+     "id": true,
+     "kms_data_key_reuse_period_seconds": true,
+     "name_prefix": true,
+     "policy": true,
+     "redrive_allow_policy": true,
+     "redrive_policy": true,
+     "sqs_managed_sse_enabled": true,
+     "tags_all": true,
+     "url": true
+    },
+    "before_sensitive": false,
+    "after_sensitive": {
+     "tags_all": {}
+    }
+   }
+  }
+ ],
+ "configuration": {
+  "provider_config": {
+   "aws": {
+    "name": "aws",
+    "full_name": "registry.terraform.io/hashicorp/aws",
+    "version_constraint": "6.74.0",
+    "expressions": {
+     "region": {
+      "constant_value": "eu-west-1"
+     }
+    }
+   }
+  },
+  "root_module": {
+   "resources": [
+    {
+     "address": "aws_cloudwatch_log_group.l",
+     "mode": "managed",
+     "type": "aws_cloudwatch_log_group",
+     "name": "l",
+     "provider_config_key": "aws",
+     "expressions": {
+      "name": {
+       "constant_value": "/asplanned/fixture"
+      },
+      "retention_in_days": {
+       "constant_value": 1
+      }
+     },
+     "schema_version": 0
+    },
+    {
+     "address": "aws_iam_role.r",
+     "mode": "managed",
+     "type": "aws_iam_role",
+     "name": "r",
+     "provider_config_key": "aws",
+     "expressions": {
+      "assume_role_policy": {},
+      "name": {
+       "constant_value": "asplanned-fixture-role"
+      }
+     },
+     "schema_version": 0
+    },
+    {
+     "address": "aws_iam_role_policy.r",
+     "mode": "managed",
+     "type": "aws_iam_role_policy",
+     "name": "r",
+     "provider_config_key": "aws",
+     "expressions": {
+      "name": {
+       "constant_value": "read-queue"
+      },
+      "policy": {
+       "references": [
+        "aws_sqs_queue.q.arn",
+        "aws_sqs_queue.q"
+       ]
+      },
+      "role": {
+       "references": [
+        "aws_iam_role.r.id",
+        "aws_iam_role.r"
+       ]
+      }
+     },
+     "schema_version": 0
+    },
+    {
+     "address": "aws_s3_bucket.b",
+     "mode": "managed",
+     "type": "aws_s3_bucket",
+     "name": "b",
+     "provider_config_key": "aws",
+     "expressions": {
+      "bucket": {
+       "constant_value": "asplanned-fixture-bucket"
+      },
+      "force_destroy": {
+       "constant_value": true
+      }
+     },
+     "schema_version": 0
+    },
+    {
+     "address": "aws_s3_bucket_versioning.b",
+     "mode": "managed",
+     "type": "aws_s3_bucket_versioning",
+     "name": "b",
+     "provider_config_key": "aws",
+     "expressions": {
+      "bucket": {
+       "references": [
+        "aws_s3_bucket.b.id",
+        "aws_s3_bucket.b"
+       ]
+      },
+      "versioning_configuration": [
+       {
+        "status": {
+         "constant_value": "Enabled"
+        }
+       }
+      ]
+     },
+     "schema_version": 0
+    },
+    {
+     "address": "aws_sns_topic.t",
+     "mode": "managed",
+     "type": "aws_sns_topic",
+     "name": "t",
+     "provider_config_key": "aws",
+     "expressions": {
+      "name": {
+       "constant_value": "asplanned-fixture-topic"
+      }
+     },
+     "schema_version": 0
+    },
+    {
+     "address": "aws_sqs_queue.q",
+     "mode": "managed",
+     "type": "aws_sqs_queue",
+     "name": "q",
+     "provider_config_key": "aws",
+     "expressions": {
+      "name": {
+       "constant_value": "asplanned-fixture-queue"
+      }
+     },
+     "schema_version": 0
+    }
+   ]
+  }
+ },
+ "relevant_attributes": [
+  {
+   "resource": "aws_sqs_queue.q",
+   "attribute": [
+    "arn"
+   ]
+  },
+  {
+   "resource": "aws_iam_role.r",
+   "attribute": [
+    "id"
+   ]
+  },
+  {
+   "resource": "aws_s3_bucket.b",
+   "attribute": [
+    "id"
+   ]
+  }
+ ],
+ "timestamp": "2026-12-12T13:34:07Z",
+ "applyable": true,
+ "complete": true,
+ "errored": false
+}
