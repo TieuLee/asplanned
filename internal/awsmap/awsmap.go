@@ -3,6 +3,7 @@
 package awsmap
 
 import (
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -15,6 +16,9 @@ type Target struct {
 	Partition string // usually "aws"
 	Region    string
 	Account   string
+	// Boundary, if set, is a permissions boundary policy ARN every role the
+	// plan creates or gives permissions to must have.
+	Boundary string
 }
 
 // Grant is a set of actions allowed on a set of resources, optionally with an
@@ -43,6 +47,40 @@ type Result struct {
 	Tiers    map[string]Tier // resource address -> tier
 	Notes    []Problem       // actions left out of actions-only resources
 	Problems []Problem
+	IAM      IAMExpect // what IAM should look like after the apply
+}
+
+// IAMExpect is what the plan says IAM roles and policies will contain, so
+// asplanned can compare it with AWS after the apply. IAM can't limit what a
+// trust policy or policy document says, so this is checked afterwards.
+type IAMExpect struct {
+	Roles    []RoleExpect
+	Inline   []InlineExpect
+	Policies []PolicyExpect
+	// For roles created by this plan: the only inline policy names and
+	// managed policy ARNs they should end up with.
+	InlineNames  map[string][]string // role name -> policy names
+	AttachedARNs map[string][]string // role name -> policy ARNs
+}
+
+// RoleExpect is one role the plan creates or updates. A document or boundary
+// that isn't known at plan time is empty and Known says so.
+type RoleExpect struct {
+	Address, Name, Trust, Boundary string
+	TrustKnown, BoundaryKnown      bool
+	Created                        bool
+}
+
+// InlineExpect is one inline role policy.
+type InlineExpect struct {
+	Address, Role, Name, Document string
+	Known                         bool
+}
+
+// PolicyExpect is one customer managed policy.
+type PolicyExpect struct {
+	Address, ARN, Document string
+	Known                  bool
 }
 
 // Problem is a change asplanned can't scope. Any problem stops the run.
@@ -105,6 +143,10 @@ func Map(p *tfplan.Plan, t Target) Result {
 			continue
 		}
 		m, exact := mappers[rc.Type]
+		if !exact && sensitiveType(rc.Type) {
+			res.Problems = append(res.Problems, Problem{rc.Address, fmt.Sprintf("resource type %s can change who has access or turn off logging, so it must be mapped to exact ARNs, and it isn't yet", rc.Type)})
+			continue
+		}
 		for _, op := range ops {
 			if !exact {
 				acts, ok := pikeActions(rc, op)
@@ -120,8 +162,8 @@ func Map(p *tfplan.Plan, t Target) Result {
 						reads[a] = true
 					case a == "iam:PassRole":
 						passRole = true
-					case guarded(a, rc.Type):
-						res.Notes = append(res.Notes, Problem{rc.Address, "left out " + a + " (only allowed for resources of that service)"})
+					case guarded(a):
+						res.Notes = append(res.Notes, Problem{rc.Address, "left out " + a + " (never allowed on any resource)"})
 					default:
 						writes = append(writes, a)
 					}
@@ -155,8 +197,9 @@ func Map(p *tfplan.Plan, t Target) Result {
 			case tfplan.OpDelete:
 				actions = m.delete
 			}
+			var gs []Grant
 			if len(arns) > 0 {
-				res.Grants = append(res.Grants, Grant{Actions: actions, Resources: arns})
+				gs = append(gs, Grant{Actions: actions, Resources: arns})
 			}
 			if m.extra != nil {
 				more, err := m.extra(c)
@@ -164,9 +207,20 @@ func Map(p *tfplan.Plan, t Target) Result {
 					res.Problems = append(res.Problems, Problem{rc.Address, err.Error()})
 					continue
 				}
-				res.Grants = append(res.Grants, more...)
+				gs = append(gs, more...)
 			}
+			if t.Boundary != "" {
+				if err := c.checkBoundary(arns); err != nil {
+					res.Problems = append(res.Problems, Problem{rc.Address, err.Error()})
+					continue
+				}
+				gs = withBoundary(gs, t.Boundary)
+			}
+			res.Grants = append(res.Grants, gs...)
 			res.Tiers[rc.Address] = TierExact
+			if op != tfplan.OpDelete {
+				c.expect(&res.IAM, arns)
+			}
 		}
 	}
 	for a := range reads {
@@ -176,35 +230,39 @@ func Map(p *tfplan.Plan, t Target) Result {
 	return res
 }
 
-// guardedServices are services whose write actions are only allowed on
-// actions-only resources of the same service. Granting them on any resource
-// for another service's resource could let a provider escalate privileges
-// (for example attaching a role to any instance profile) or turn off audit
-// logging. The resource type prefixes say which resources may use them.
-var guardedServices = map[string][]string{
-	"iam":           {"aws_iam_"},
-	"sts":           {},
-	"organizations": {"aws_organizations_"},
-	"cloudtrail":    {"aws_cloudtrail"},
-	"guardduty":     {"aws_guardduty_"},
-	"config":        {"aws_config_"},
+// guardedServices are services whose writes are never allowed on any
+// resource. Allowing them could let a provider give itself access (for
+// example creating an IAM user and access key, or adding a role to any
+// instance profile) or turn off audit logging. Resource types of these
+// services must be mapped exactly; other services' resources that list these
+// actions get them left out.
+var guardedServices = map[string]string{
+	"iam":           "aws_iam_",
+	"sts":           "aws_sts_",
+	"organizations": "aws_organizations_",
+	"cloudtrail":    "aws_cloudtrail",
+	"guardduty":     "aws_guardduty_",
+	"config":        "aws_config_",
 }
 
-func guarded(action, resourceType string) bool {
+// guarded reports whether an action may not be granted on any resource.
+func guarded(action string) bool {
 	if action == "iam:CreateServiceLinkedRole" {
 		return false
 	}
 	svc, _, _ := strings.Cut(action, ":")
-	prefixes, ok := guardedServices[svc]
-	if !ok {
-		return false
-	}
-	for _, p := range prefixes {
-		if strings.HasPrefix(resourceType, p) {
-			return false
+	_, ok := guardedServices[svc]
+	return ok
+}
+
+// sensitiveType reports whether a resource type belongs to a guarded service.
+func sensitiveType(t string) bool {
+	for _, prefix := range guardedServices {
+		if strings.HasPrefix(t, prefix) {
+			return true
 		}
 	}
-	return true
+	return false
 }
 
 // roleARNs finds the IAM role ARNs an actions-only resource names, such as
@@ -507,7 +565,7 @@ var mappers = map[string]mapper{
 	},
 	"aws_iam_role": {
 		create: []string{"iam:CreateRole", "iam:TagRole"},
-		update: []string{"iam:UpdateRole", "iam:UpdateAssumeRolePolicy", "iam:TagRole", "iam:UntagRole"},
+		update: []string{"iam:UpdateRole", "iam:UpdateAssumeRolePolicy", "iam:PutRolePermissionsBoundary", "iam:TagRole", "iam:UntagRole"},
 		delete: []string{"iam:DeleteRole"},
 		arns: func(c ctx) ([]string, error) {
 			a, err := c.roleARN("name")
@@ -561,4 +619,110 @@ var mappers = map[string]mapper{
 			}}, nil
 		},
 	},
+}
+
+// boundaryActions add permissions to a role. With a boundary set, they are
+// only allowed on roles that have it (the iam:PermissionsBoundary condition).
+var boundaryActions = map[string]bool{
+	"iam:CreateRole":                 true,
+	"iam:PutRolePolicy":              true,
+	"iam:AttachRolePolicy":           true,
+	"iam:PutRolePermissionsBoundary": true,
+}
+
+// withBoundary moves boundary actions into grants that require the boundary.
+func withBoundary(gs []Grant, boundary string) []Grant {
+	var out []Grant
+	for _, g := range gs {
+		var plain, bound []string
+		for _, a := range g.Actions {
+			if boundaryActions[a] {
+				bound = append(bound, a)
+			} else {
+				plain = append(plain, a)
+			}
+		}
+		if len(plain) > 0 {
+			p := g
+			p.Actions = plain
+			out = append(out, p)
+		}
+		if len(bound) > 0 {
+			cond := map[string]map[string][]string{}
+			for k, v := range g.Condition {
+				cond[k] = v
+			}
+			se := map[string][]string{}
+			for k, v := range cond["StringEquals"] {
+				se[k] = v
+			}
+			se["iam:PermissionsBoundary"] = []string{boundary}
+			cond["StringEquals"] = se
+			out = append(out, Grant{Actions: bound, Resources: g.Resources, Condition: cond})
+		}
+	}
+	return out
+}
+
+// checkBoundary stops plans that would fail or get around the boundary: a
+// role without it, or a change to the boundary policy itself.
+func (c ctx) checkBoundary(arns []string) error {
+	if c.op == tfplan.OpDelete {
+		return nil
+	}
+	switch c.rc.Type {
+	case "aws_iam_role":
+		b, ok := c.rc.Value(c.op, "permissions_boundary")
+		if !ok || b != c.t.Boundary {
+			return fmt.Errorf("--boundary is set, so this role must set permissions_boundary = %q", c.t.Boundary)
+		}
+	case "aws_iam_policy":
+		for _, a := range arns {
+			if a == c.t.Boundary {
+				return errors.New("this plan changes the permissions boundary policy itself, which --boundary can't allow")
+			}
+		}
+	}
+	return nil
+}
+
+// expect records what an IAM resource should contain after the apply.
+func (c ctx) expect(e *IAMExpect, arns []string) {
+	if e.InlineNames == nil {
+		e.InlineNames, e.AttachedARNs = map[string][]string{}, map[string][]string{}
+	}
+	switch c.rc.Type {
+	case "aws_iam_role":
+		name, _ := c.need("name")
+		trust, tk := c.rc.Value(c.op, "assume_role_policy")
+		b, bk := c.rc.Value(c.op, "permissions_boundary")
+		if !bk && c.rc.Change.AfterUnknown["permissions_boundary"] != true {
+			bk = true // not set at all: no boundary expected
+		}
+		created := c.op == tfplan.OpCreate
+		e.Roles = append(e.Roles, RoleExpect{Address: c.rc.Address, Name: name, Trust: trust, TrustKnown: tk, Boundary: b, BoundaryKnown: bk, Created: created})
+		if created {
+			if _, ok := e.InlineNames[name]; !ok {
+				e.InlineNames[name] = []string{}
+			}
+			if _, ok := e.AttachedARNs[name]; !ok {
+				e.AttachedARNs[name] = []string{}
+			}
+		}
+	case "aws_iam_role_policy":
+		role, _ := c.need("role")
+		name, _ := c.need("name")
+		doc, ok := c.rc.Value(c.op, "policy")
+		e.Inline = append(e.Inline, InlineExpect{Address: c.rc.Address, Role: role, Name: name, Document: doc, Known: ok})
+		e.InlineNames[role] = append(e.InlineNames[role], name)
+	case "aws_iam_policy":
+		doc, ok := c.rc.Value(c.op, "policy")
+		if len(arns) == 1 {
+			e.Policies = append(e.Policies, PolicyExpect{Address: c.rc.Address, ARN: arns[0], Document: doc, Known: ok})
+		}
+	case "aws_iam_role_policy_attachment":
+		role, _ := c.need("role")
+		pa, _ := c.need("policy_arn")
+		e.AttachedARNs[role] = append(e.AttachedARNs[role], pa)
+	}
 }

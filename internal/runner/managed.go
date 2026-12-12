@@ -10,6 +10,7 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/config"
+	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/iam"
 	iamtypes "github.com/aws/aws-sdk-go-v2/service/iam/types"
 	"github.com/aws/aws-sdk-go-v2/service/sts"
@@ -73,7 +74,7 @@ func (tp *TempPolicies) Delete(ctx context.Context) error {
 // AssumeWithManaged assumes roleARN limited to the given managed policies.
 // New IAM policies take a few seconds to be usable, so it retries for up to a
 // minute while STS says a policy doesn't exist yet.
-func AssumeWithManaged(ctx context.Context, roleARN, region, runID string, policyARNs []string) (*Creds, error) {
+func AssumeWithManaged(ctx context.Context, roleARN, region, runID string, policyARNs []string, d time.Duration) (*Creds, error) {
 	cfg, err := config.LoadDefaultConfig(ctx, config.WithRegion(region))
 	if err != nil {
 		return nil, fmt.Errorf("loading AWS credentials: %w", err)
@@ -89,7 +90,7 @@ func AssumeWithManaged(ctx context.Context, roleARN, region, runID string, polic
 			RoleArn:         aws.String(roleARN),
 			RoleSessionName: aws.String("asplanned-" + runID),
 			PolicyArns:      pas,
-			DurationSeconds: aws.Int32(int32((15 * time.Minute).Seconds())),
+			DurationSeconds: aws.Int32(int32(d.Seconds())),
 		})
 		if err == nil {
 			c := out.Credentials
@@ -104,4 +105,15 @@ func AssumeWithManaged(ctx context.Context, roleARN, region, runID string, polic
 		case <-time.After(3 * time.Second):
 		}
 	}
+}
+
+// IAMClient returns an IAM client that uses the scoped credentials. The
+// post-apply check uses it, so it runs with the same limited access.
+func IAMClient(ctx context.Context, region string, c *Creds) (*iam.Client, error) {
+	cfg, err := config.LoadDefaultConfig(ctx, config.WithRegion(region),
+		config.WithCredentialsProvider(credentials.NewStaticCredentialsProvider(c.AccessKeyID, c.SecretAccessKey, c.SessionToken)))
+	if err != nil {
+		return nil, err
+	}
+	return iam.NewFromConfig(cfg), nil
 }

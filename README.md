@@ -4,7 +4,7 @@
 
 asplanned limits the credentials used for `terraform apply` (or `tofu apply`) to the changes in the reviewed plan. Anything the plan didn't mention gets AccessDenied, even if a provider tries it.
 
-> **Status: early development.** `asplanned policy` and `asplanned exec` work, and a real apply and destroy have run through `exec`. Don't use it in production yet. v0.1 is planned for January 2027.
+> **Status: early development.** `asplanned policy` and `asplanned exec` work. Real applies and destroys have run through `exec`, including an EKS cluster with a node group. Don't use it in production yet. v0.1 is planned for January 2027.
 
 ## Try it
 
@@ -32,9 +32,22 @@ asplanned works with about 1,580 AWS resource types, in two tiers. It tells you 
 For actions-only resources, some actions are too dangerous to allow on any resource:
 
 - `iam:PassRole` is limited to the role ARNs the resource names in the plan (such as `role_arn` or `node_role_arn`).
-- Other writes to IAM, STS, Organizations, CloudTrail, GuardDuty and Config are left out, unless the resource belongs to that service. This blocks privilege escalation (such as adding a role to any instance profile) and turning off audit logs. asplanned lists anything it leaves out. If an apply then fails with AccessDenied, please open an issue.
+- Other writes to IAM, STS, Organizations, CloudTrail, GuardDuty and Config are never allowed on any resource. asplanned lists anything it leaves out. If an apply then fails with AccessDenied, please open an issue.
 
-Resource types in neither tier stop the run.
+Resource types from those services that aren't mapped exactly (such as `aws_iam_user` or `aws_cloudtrail`) stop the run, because on any resource they would let a provider give itself access or turn off audit logs. Resource types in neither tier stop the run.
+
+### IAM roles and policies
+
+IAM can limit which roles and policies a session writes, but not what they say. So asplanned does two more things:
+
+- **IAM check after every apply.** asplanned compares the roles, trust policies, inline policies and managed policies in AWS with the plan. It also checks that roles the plan created have no inline or attached policies the plan didn't include. Any difference fails the run and is printed next to the plan's version. Documents not known at plan time (for example ones that use another resource's ARN) are listed as not checked.
+- **Permissions boundary (`--boundary ARN`, optional).** With this set, asplanned only allows `iam:CreateRole`, `iam:PutRolePolicy`, `iam:AttachRolePolicy` and `iam:PutRolePermissionsBoundary` on roles that have this boundary. Every role in the plan must set `permissions_boundary` to it, or asplanned stops. A provider can then never give a role more than the boundary allows, even with a changed trust policy. Changes to the boundary policy itself are refused.
+
+```bash
+asplanned exec --boundary arn:aws:iam::111122223333:policy/app-boundary \
+  --role arn:aws:iam::111122223333:role/apply --plan plan.tfplan --region eu-west-1 \
+  -- terraform apply plan.tfplan
+```
 
 ### Large plans
 
@@ -56,6 +69,7 @@ This isn't theoretical. In September 2026 malicious look-alike providers were pu
 - **A compromised CI runner.** An attacker on the runner can skip asplanned and use the runner's own credentials. That needs a separate broker, which is future work.
 - **A plan changed before review.** asplanned trusts the plan it's given.
 - **Reading data the plan touches.** Reads stay broad (see below), so a provider can still read secrets in resources it manages.
+- **Changing what a planned IAM role or policy says, without a boundary.** IAM can't limit what a trust policy or policy document says. asplanned's IAM check (below) catches this after the apply, but can't stop it. Use `--boundary` to cap what any planned role can do.
 - **Misusing actions-only permissions.** For actions-only resources, a provider can act on any resource of that kind, not only the planned one. For example, a plan with an EKS node group allows `ec2:RunInstances`, so a provider could launch extra instances (though not with a role the plan doesn't name).
 
 ## How it works
@@ -83,7 +97,7 @@ This isn't theoretical. In September 2026 malicious look-alike providers were pu
 
 ## Credits
 
-The actions-only tier uses resource mappings from [pike](https://github.com/JamesWoolfenden/pike) by James Woolfenden (Apache-2.0). See [`third_party/pike`](third_party/pike) for the version and changes.
+The actions-only tier uses resource mappings from [pike](https://github.com/JamesWoolfenden/pike) by James Woolfenden (Apache-2.0). See [`third_party/pike`](third_party/pike) for the version and changes. asplanned adds a few fixes of its own on top (in `internal/awsmap/pike.go`), found by testing real applies.
 
 ## Licence
 

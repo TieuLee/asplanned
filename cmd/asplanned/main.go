@@ -23,6 +23,7 @@ import (
 	"github.com/geek0ps/asplanned/internal/policy"
 	"github.com/geek0ps/asplanned/internal/runner"
 	"github.com/geek0ps/asplanned/internal/tfplan"
+	"github.com/geek0ps/asplanned/internal/verify"
 )
 
 var version = "dev"
@@ -30,10 +31,10 @@ var version = "dev"
 const usage = `asplanned: Terraform applies exactly as planned.
 
 Usage:
-  asplanned policy [--region R] [--account ID] plan.json
+  asplanned policy [--region R] [--account ID] [--boundary ARN] plan.json
       Print the session policy the plan needs. Use - to read stdin.
 
-  asplanned exec --role ARN --plan plan.tfplan [--region R] [--dry-run] -- terraform apply plan.tfplan
+  asplanned exec --role ARN --plan plan.tfplan [--region R] [--duration 1h] [--boundary ARN] [--dry-run] -- terraform apply plan.tfplan
       Assume ARN with a session policy limited to the plan, then run the command
       with only those credentials.
 
@@ -83,6 +84,7 @@ func cmdPolicy(args []string) error {
 	region := fs.String("region", os.Getenv("AWS_REGION"), "AWS region the plan applies to")
 	account := fs.String("account", "", "AWS account ID the plan applies to")
 	partition := fs.String("partition", "aws", "AWS partition")
+	boundary := fs.String("boundary", "", "permissions boundary policy ARN that every role the plan touches must have")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -105,7 +107,7 @@ func cmdPolicy(args []string) error {
 	if err != nil {
 		return err
 	}
-	doc, err := build(p, awsmap.Target{Partition: *partition, Region: *region, Account: *account})
+	doc, _, err := build(p, awsmap.Target{Partition: *partition, Region: *region, Account: *account, Boundary: *boundary})
 	if err != nil {
 		return err
 	}
@@ -127,10 +129,15 @@ func cmdExec(args []string) error {
 	planFile := fs.String("plan", "", "saved plan file (from terraform plan -out)")
 	region := fs.String("region", os.Getenv("AWS_REGION"), "AWS region")
 	dryRun := fs.Bool("dry-run", false, "print the session policy and stop")
+	boundary := fs.String("boundary", "", "permissions boundary policy ARN that every role the plan touches must have")
+	duration := fs.Duration("duration", time.Hour, "how long the scoped credentials last (15m to the role's maximum; 1h at most when assuming from another role)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	cmdArgs := fs.Args()
+	if *duration < 15*time.Minute || *duration > 12*time.Hour {
+		return errors.New("--duration must be between 15m and 12h")
+	}
 	if *role == "" || *planFile == "" || *region == "" {
 		return errors.New("exec needs --role, --plan and --region (or AWS_REGION)")
 	}
@@ -156,7 +163,7 @@ func cmdExec(args []string) error {
 	if err != nil {
 		return err
 	}
-	doc, err := build(p, awsmap.Target{Partition: partition, Region: *region, Account: account})
+	doc, res, err := build(p, awsmap.Target{Partition: partition, Region: *region, Account: account, Boundary: *boundary})
 	if err != nil {
 		return err
 	}
@@ -171,7 +178,7 @@ func cmdExec(args []string) error {
 	ctx := context.Background()
 	var creds *runner.Creds
 	if len(b) <= policy.MaxInlineChars {
-		creds, err = runner.AssumeScoped(ctx, *role, *region, string(b))
+		creds, err = runner.AssumeScoped(ctx, *role, *region, string(b), *duration)
 		if err != nil {
 			return err
 		}
@@ -198,7 +205,7 @@ func cmdExec(args []string) error {
 		if err != nil {
 			return err
 		}
-		creds, err = runner.AssumeWithManaged(ctx, *role, *region, runID, tp.ARNs)
+		creds, err = runner.AssumeWithManaged(ctx, *role, *region, runID, tp.ARNs, *duration)
 		if err != nil {
 			return err
 		}
@@ -209,12 +216,40 @@ func cmdExec(args []string) error {
 	signal.Notify(sig, os.Interrupt)
 	defer signal.Stop(sig)
 	fmt.Fprintf(os.Stderr, "asplanned: running %q with credentials limited to the plan\n", strings.Join(cmdArgs, " "))
-	return runner.Run(cmdArgs, *region, creds)
+	runErr := runner.Run(cmdArgs, *region, creds)
+	if err := checkIAM(ctx, *region, creds, res.IAM); err != nil {
+		return errors.Join(runErr, err)
+	}
+	return runErr
+}
+
+// checkIAM compares IAM roles and policies with the plan after the apply.
+// It runs even if the apply failed part way.
+func checkIAM(ctx context.Context, region string, creds *runner.Creds, e awsmap.IAMExpect) error {
+	if len(e.Roles)+len(e.Inline)+len(e.Policies)+len(e.AttachedARNs) == 0 {
+		return nil
+	}
+	c, err := runner.IAMClient(ctx, region, creds)
+	if err != nil {
+		return err
+	}
+	r, err := verify.IAM(ctx, c, e)
+	if err != nil {
+		return fmt.Errorf("post-apply IAM check couldn't finish: %w", err)
+	}
+	for _, u := range r.Unchecked {
+		fmt.Fprintf(os.Stderr, "asplanned: warning: couldn't check %s (not known at plan time)\n", u)
+	}
+	if len(r.Mismatches) > 0 {
+		return fmt.Errorf("post-apply IAM check: AWS doesn't match the plan. The provider may have added access. Check CloudTrail and fix these now:\n  - %s", strings.Join(r.Mismatches, "\n  - "))
+	}
+	fmt.Fprintf(os.Stderr, "asplanned: post-apply IAM check passed (%d roles and policies match the plan)\n", r.Checked)
+	return nil
 }
 
 // build maps the plan and returns the policy document. Any problem is an
 // error: asplanned fails closed. It prints which tier each resource got.
-func build(p *tfplan.Plan, t awsmap.Target) (policy.Document, error) {
+func build(p *tfplan.Plan, t awsmap.Target) (policy.Document, awsmap.Result, error) {
 	res := awsmap.Map(p, t)
 	if len(res.Problems) > 0 {
 		var b strings.Builder
@@ -222,7 +257,7 @@ func build(p *tfplan.Plan, t awsmap.Target) (policy.Document, error) {
 		for _, pr := range res.Problems {
 			b.WriteString("\n  - " + pr.String())
 		}
-		return policy.Document{}, errors.New(b.String())
+		return policy.Document{}, res, errors.New(b.String())
 	}
 	var exact, loose []string
 	for addr, tier := range res.Tiers {
@@ -240,7 +275,7 @@ func build(p *tfplan.Plan, t awsmap.Target) (policy.Document, error) {
 	for _, n := range res.Notes {
 		fmt.Fprintf(os.Stderr, "  note: %s\n", n)
 	}
-	return policy.Build(res.Grants, res.Reads), nil
+	return policy.Build(res.Grants, res.Reads), res, nil
 }
 
 // parseRoleARN returns the partition and account from arn:PARTITION:iam::ACCOUNT:role/NAME.

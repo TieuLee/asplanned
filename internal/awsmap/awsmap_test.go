@@ -200,21 +200,103 @@ func TestActionsOnlyGuardsPrivilegeEscalation(t *testing.T) {
 }
 
 func TestGuarded(t *testing.T) {
-	cases := []struct {
-		action, typ string
-		want        bool
-	}{
-		{"iam:AddRoleToInstanceProfile", "aws_eks_cluster", true},
-		{"iam:CreateUser", "aws_iam_user", false},
-		{"iam:CreateServiceLinkedRole", "aws_eks_cluster", false},
-		{"cloudtrail:StopLogging", "aws_s3_bucket_policy", true},
-		{"cloudtrail:CreateTrail", "aws_cloudtrail", false},
-		{"sts:AssumeRole", "aws_anything", true},
-		{"ec2:RunInstances", "aws_eks_node_group", false},
-	}
-	for _, c := range cases {
-		if got := guarded(c.action, c.typ); got != c.want {
-			t.Errorf("guarded(%s, %s) = %v", c.action, c.typ, got)
+	for a, want := range map[string]bool{
+		"iam:AddRoleToInstanceProfile": true,
+		"iam:CreateUser":               true,
+		"iam:CreateServiceLinkedRole":  false,
+		"cloudtrail:StopLogging":       true,
+		"sts:AssumeRole":               true,
+		"ec2:RunInstances":             false,
+	} {
+		if guarded(a) != want {
+			t.Errorf("guarded(%s) != %v", a, want)
 		}
+	}
+}
+
+func TestSensitiveTypesFailClosed(t *testing.T) {
+	for _, typ := range []string{"aws_iam_user", "aws_iam_access_key", "aws_iam_instance_profile", "aws_cloudtrail", "aws_organizations_account", "aws_guardduty_detector"} {
+		p := parse(t, `{"format_version":"1.2","resource_changes":[{"address":"`+typ+`.x","mode":"managed","type":"`+typ+`","name":"x",
+			"provider_name":"registry.terraform.io/hashicorp/aws","change":{"actions":["create"],"after":{"name":"n"},"after_unknown":{}}}]}`)
+		r := Map(p, target)
+		if len(r.Problems) != 1 || len(r.Grants) != 0 {
+			t.Errorf("%s: want one problem and no grants, got %v / %v", typ, r.Problems, r.Grants)
+		}
+	}
+}
+
+func TestBoundary(t *testing.T) {
+	const b = "arn:aws:iam::111122223333:policy/asplanned-boundary"
+	role := func(boundary string) string {
+		return `{"format_version":"1.2","resource_changes":[{"address":"aws_iam_role.r","mode":"managed","type":"aws_iam_role","name":"r",
+		"provider_name":"registry.terraform.io/hashicorp/aws","change":{"actions":["create"],"after":{"name":"app","path":"/","assume_role_policy":"{}"` + boundary + `},"after_unknown":{}}},
+		{"address":"aws_iam_role_policy.p","mode":"managed","type":"aws_iam_role_policy","name":"p",
+		"provider_name":"registry.terraform.io/hashicorp/aws","change":{"actions":["create"],"after":{"name":"logs","role":"app","policy":"{}"},"after_unknown":{}}}]}`
+	}
+	tg := target
+	tg.Boundary = b
+	r := Map(parse(t, role("")), tg)
+	if len(r.Problems) != 1 || !strings.Contains(r.Problems[0].Reason, "permissions_boundary") {
+		t.Fatalf("want a missing-boundary problem, got %v", r.Problems)
+	}
+	r = Map(parse(t, role(`,"permissions_boundary":"`+b+`"`)), tg)
+	if len(r.Problems) != 0 {
+		t.Fatal(r.Problems)
+	}
+	for _, g := range r.Grants {
+		for _, a := range g.Actions {
+			if a == "iam:CreateRole" || a == "iam:PutRolePolicy" {
+				if g.Condition["StringEquals"]["iam:PermissionsBoundary"][0] != b {
+					t.Errorf("%s has no boundary condition: %+v", a, g)
+				}
+			}
+			if a == "iam:TagRole" && g.Condition != nil {
+				t.Errorf("TagRole shouldn't need the boundary")
+			}
+		}
+	}
+	if len(r.IAM.Roles) != 1 || r.IAM.Roles[0].Boundary != b || !r.IAM.Roles[0].Created {
+		t.Errorf("expect: %+v", r.IAM.Roles)
+	}
+	if got := r.IAM.InlineNames["app"]; len(got) != 1 || got[0] != "logs" {
+		t.Errorf("inline names: %v", got)
+	}
+}
+
+func TestActionsOnlyDeleteKeepsReads(t *testing.T) {
+	p := parse(t, `{"format_version":"1.2","resource_changes":[{"address":"aws_eks_cluster.c","mode":"managed","type":"aws_eks_cluster","name":"c",
+		"provider_name":"registry.terraform.io/hashicorp/aws","change":{"actions":["delete"],"before":{"name":"demo"},"after":null}}]}`)
+	r := Map(p, target)
+	if !slices.Contains(r.Reads, "eks:DescribeCluster") {
+		t.Errorf("delete needs DescribeCluster to wait: %v", r.Reads)
+	}
+}
+
+func TestRouteTableInlineRoutes(t *testing.T) {
+	p := parse(t, `{"format_version":"1.2","resource_changes":[{"address":"aws_route_table.r","mode":"managed","type":"aws_route_table","name":"r",
+		"provider_name":"registry.terraform.io/hashicorp/aws","change":{"actions":["create"],"after":{"route":[{"cidr_block":"0.0.0.0/0"}]},"after_unknown":{}}}]}`)
+	var acts []string
+	for _, g := range Map(p, target).Grants {
+		acts = append(acts, g.Actions...)
+	}
+	if !slices.Contains(acts, "ec2:CreateRoute") {
+		t.Errorf("missing ec2:CreateRoute: %v", acts)
+	}
+}
+
+func TestActionsOnlyDeleteUsesApplyRemovals(t *testing.T) {
+	p := parse(t, `{"format_version":"1.2","resource_changes":[{"address":"aws_internet_gateway.g","mode":"managed","type":"aws_internet_gateway","name":"g",
+		"provider_name":"registry.terraform.io/hashicorp/aws","change":{"actions":["delete"],"before":{"vpc_id":"vpc-1"},"after":null}}]}`)
+	var acts []string
+	for _, g := range Map(p, target).Grants {
+		acts = append(acts, g.Actions...)
+	}
+	for _, want := range []string{"ec2:DeleteInternetGateway", "ec2:DetachInternetGateway"} {
+		if !slices.Contains(acts, want) {
+			t.Errorf("missing %s in %v", want, acts)
+		}
+	}
+	if slices.Contains(acts, "ec2:CreateInternetGateway") {
+		t.Error("delete shouldn't get create")
 	}
 }

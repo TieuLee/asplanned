@@ -30,8 +30,8 @@ func ShowJSON(tf, planFile, region string) ([]byte, error) {
 }
 
 // AssumeScoped assumes roleARN with the session policy, using the caller's
-// default credentials, for 15 minutes.
-func AssumeScoped(ctx context.Context, roleARN, region, policyJSON string) (*Creds, error) {
+// default credentials, for duration d.
+func AssumeScoped(ctx context.Context, roleARN, region, policyJSON string, d time.Duration) (*Creds, error) {
 	cfg, err := config.LoadDefaultConfig(ctx, config.WithRegion(region))
 	if err != nil {
 		return nil, fmt.Errorf("loading AWS credentials: %w", err)
@@ -41,7 +41,7 @@ func AssumeScoped(ctx context.Context, roleARN, region, policyJSON string) (*Cre
 		RoleArn:         aws.String(roleARN),
 		RoleSessionName: aws.String("asplanned-" + hex.EncodeToString(sum[:6])),
 		Policy:          aws.String(policyJSON),
-		DurationSeconds: aws.Int32(int32((15 * time.Minute).Seconds())),
+		DurationSeconds: aws.Int32(int32(d.Seconds())),
 	})
 	if err != nil {
 		return nil, fmt.Errorf("assuming %s with the plan's session policy: %w", roleARN, err)

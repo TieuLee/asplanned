@@ -5,6 +5,7 @@ import (
 	"compress/gzip"
 	_ "embed"
 	"encoding/json"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -83,21 +84,58 @@ func pikeActions(rc tfplan.ResourceChange, op tfplan.Op) ([]string, bool) {
 			acts = e.Apply
 		}
 	case tfplan.OpDelete:
-		acts = e.Destroy
+		// pike often lists delete actions under apply (its tests create and
+		// destroy), so delete-type actions from apply are included too.
+		acts = append([]string(nil), e.Destroy...)
+		for _, a := range e.Apply {
+			if isRemoval(a) {
+				acts = append(acts, a)
+			}
+		}
 		if len(acts) == 0 {
 			acts = e.Apply
 		}
 	}
 	acts = append([]string(nil), acts...)
+	attrs := map[string][]string{}
+	for a, x := range e.Attributes {
+		attrs[a] = x
+	}
+	for a, x := range pikeAdditions[rc.Type] {
+		attrs[a] = append(attrs[a], x...)
+	}
 	if op != tfplan.OpDelete {
-		for attr, extra := range e.Attributes {
+		for attr, extra := range attrs {
 			if isSet(rc.Change.After[attr]) || rc.Change.AfterUnknown[attr] == true {
 				acts = append(acts, extra...)
 			}
 		}
 	}
+	// Terraform reads a resource on every operation (refreshing, and waiting
+	// for creates and deletes to finish), so every read is always included.
+	for _, list := range [][]string{e.Apply, e.Modify, e.Destroy} {
+		for _, a := range list {
+			if IsRead(a) {
+				acts = append(acts, a)
+			}
+		}
+	}
+	for _, x := range attrs {
+		for _, a := range x {
+			if IsRead(a) {
+				acts = append(acts, a)
+			}
+		}
+	}
 	sort.Strings(acts)
-	return acts, true
+	return slices.Compact(acts), true
+}
+
+// pikeAdditions are actions asplanned adds to pike's data, by resource type
+// and attribute, where testing showed pike's list falls short.
+var pikeAdditions = map[string]map[string][]string{
+	// Routes set inline on a route table.
+	"aws_route_table": {"route": {"ec2:CreateRoute", "ec2:DeleteRoute", "ec2:ReplaceRoute"}},
 }
 
 func isSet(v any) bool {
@@ -114,4 +152,17 @@ func isSet(v any) bool {
 		return x
 	}
 	return true
+}
+
+// removalVerbs are verbs that delete or detach something.
+var removalVerbs = []string{"Delete", "Detach", "Disassociate", "Remove", "Deregister", "Release", "Revoke", "Terminate", "Untag", "Disable", "Unassign"}
+
+func isRemoval(action string) bool {
+	_, verb, _ := strings.Cut(action, ":")
+	for _, v := range removalVerbs {
+		if strings.HasPrefix(verb, v) {
+			return true
+		}
+	}
+	return false
 }
