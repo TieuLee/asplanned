@@ -4,8 +4,8 @@
 class Asplanned < Formula
   desc "Run terraform apply with AWS credentials limited to the reviewed plan"
   homepage "https://github.com/geek0ps/asplanned"
-  url "https://github.com/geek0ps/asplanned/archive/refs/tags/v0.1.0-alpha.2.tar.gz"
-  sha256 "1d770ac2e3d772c30154efdaa7852b6d0a8aaade74899a16226fa991b2e540e7"
+  url "https://github.com/geek0ps/asplanned/archive/refs/tags/v0.1.0-alpha.3.tar.gz"
+  sha256 "eecd70b3acc0e1caf3648e0beb2df9938c6cfb95ed143078e7a43ce85a786547"
   license "Apache-2.0"
   head "https://github.com/geek0ps/asplanned.git", branch: "main"
 
