@@ -107,16 +107,227 @@ func TestUnsupportedTypesStop(t *testing.T) {
 	}
 }
 
-func TestNoTypeGrantsAuthorizationActions(t *testing.T) {
-	for typ, ty := range types {
-		for _, j := range ty.joins {
-			if guarded(j.action) {
-				t.Errorf("%s grants %s", typ, j.action)
+func TestTableNeverGrantsAccessControl(t *testing.T) {
+	if n := len(Supported()); n < 500 {
+		t.Fatalf("only %d supported types; is azdata.json.gz complete?", n)
+	}
+	for typ, ty := range table.Types {
+		if ty.No != "" {
+			continue
+		}
+		for _, a := range []string{ty.ARM + "/write", ty.ARM + "/delete"} {
+			if guarded(a) {
+				t.Errorf("%s grants %s", typ, a)
 			}
 		}
-		if guarded(ty.rtype + "/write") {
-			t.Errorf("%s writes %s", typ, ty.rtype)
+		if accessy(ty.ARM) {
+			t.Errorf("%s (%s) changes access control but is supported", typ, ty.ARM)
 		}
+	}
+	for typ, js := range table.Joins {
+		for _, j := range js {
+			if guarded(j) || !strings.HasPrefix(strings.ToLower(j), typ+"/join") {
+				t.Errorf("join action %s for %s", j, typ)
+			}
+		}
+	}
+}
+
+func accessy(arm string) bool {
+	l := strings.ToLower(arm)
+	for _, s := range []string{"microsoft.authorization/", "roleassignment", "roledefinition", "accesspolic", "federatedidentitycredential", "microsoft.keyvault/"} {
+		if strings.Contains(l, s) {
+			return true
+		}
+	}
+	return false
+}
+
+// The generated table agrees with the types first mapped and tested by hand.
+func TestHandMappedTypes(t *testing.T) {
+	want := map[string]azType{
+		"azurerm_resource_group":                            {ARM: "Microsoft.Resources/subscriptions/resourceGroups", ID: "/subscriptions/{subscription}/resourceGroups/{name}"},
+		"azurerm_virtual_network":                           {ARM: "Microsoft.Network/virtualNetworks", ID: "/subscriptions/{subscription}/resourceGroups/{resource_group_name}/providers/Microsoft.Network/virtualNetworks/{name}"},
+		"azurerm_network_security_group":                    {ARM: "Microsoft.Network/networkSecurityGroups", ID: "/subscriptions/{subscription}/resourceGroups/{resource_group_name}/providers/Microsoft.Network/networkSecurityGroups/{name}"},
+		"azurerm_route_table":                               {ARM: "Microsoft.Network/routeTables", ID: "/subscriptions/{subscription}/resourceGroups/{resource_group_name}/providers/Microsoft.Network/routeTables/{name}"},
+		"azurerm_application_security_group":                {ARM: "Microsoft.Network/applicationSecurityGroups", ID: "/subscriptions/{subscription}/resourceGroups/{resource_group_name}/providers/Microsoft.Network/applicationSecurityGroups/{name}"},
+		"azurerm_user_assigned_identity":                    {ARM: "Microsoft.ManagedIdentity/userAssignedIdentities", ID: "/subscriptions/{subscription}/resourceGroups/{resource_group_name}/providers/Microsoft.ManagedIdentity/userAssignedIdentities/{name}"},
+		"azurerm_subnet":                                    {ARM: "Microsoft.Network/virtualNetworks/subnets", ID: "/subscriptions/{subscription}/resourceGroups/{resource_group_name}/providers/Microsoft.Network/virtualNetworks/{virtual_network_name}/subnets/{name}"},
+		"azurerm_network_security_rule":                     {ARM: "Microsoft.Network/networkSecurityGroups/securityRules", ID: "/subscriptions/{subscription}/resourceGroups/{resource_group_name}/providers/Microsoft.Network/networkSecurityGroups/{network_security_group_name}/securityRules/{name}"},
+		"azurerm_route":                                     {ARM: "Microsoft.Network/routeTables/routes", ID: "/subscriptions/{subscription}/resourceGroups/{resource_group_name}/providers/Microsoft.Network/routeTables/{route_table_name}/routes/{name}"},
+		"azurerm_subnet_network_security_group_association": {ARM: "Microsoft.Network/virtualNetworks/subnets", ID: "{subnet_id}", Writes: true},
+		"azurerm_subnet_route_table_association":            {ARM: "Microsoft.Network/virtualNetworks/subnets", ID: "{subnet_id}", Writes: true},
+	}
+	for typ, w := range want {
+		got := table.Types[typ]
+		if got.No != "" || !strings.EqualFold(got.ARM, w.ARM) || got.ID != w.ID || got.Writes != w.Writes {
+			t.Errorf("%s: got %+v, want %+v", typ, got, w)
+		}
+	}
+}
+
+func TestSensitiveTypesFailClosed(t *testing.T) {
+	for _, typ := range []string{
+		"azurerm_role_assignment", "azurerm_role_definition", "azurerm_key_vault", "azurerm_key_vault_access_policy",
+		"azurerm_key_vault_secret", "azurerm_federated_identity_credential", "azurerm_storage_account",
+		"azurerm_storage_container", "azurerm_management_lock", "azurerm_resource_group_policy_assignment",
+		"azurerm_cosmosdb_sql_role_assignment", "azurerm_resource_group_template_deployment",
+	} {
+		ty, ok := table.Types[typ]
+		if !ok {
+			t.Errorf("%s missing from the table", typ)
+			continue
+		}
+		if ty.No == "" {
+			t.Errorf("%s is supported; it must fail closed", typ)
+		}
+		p := plan(t, rc(typ, typ+".x", []string{"create"}, nil, map[string]any{"name": "x", "resource_group_name": "app"}))
+		if r := Map(p, Target{sub}); len(r.Problems) != 1 || len(r.Grants) != 0 {
+			t.Errorf("%s: want a problem and no grants, got %v / %v", typ, r.Problems, r.Grants)
+		}
+	}
+}
+
+func TestChildCreateIsScopedToExistingParent(t *testing.T) {
+	vnet := rg + "/providers/Microsoft.Network/virtualNetworks/v"
+	p := plan(t, rc("azurerm_subnet", "azurerm_subnet.s", []string{"create"}, nil,
+		map[string]any{"name": "s", "resource_group_name": "app", "virtual_network_name": "v"}))
+	r := Map(p, Target{sub})
+	if len(r.Problems) > 0 {
+		t.Fatal(r.Problems)
+	}
+	want := `[{"Scope":"` + vnet + `","Actions":["Microsoft.Network/virtualNetworks/subnets/write"]}]`
+	if g := grants(r); g != want {
+		t.Errorf("got %s\nwant %s", g, want)
+	}
+	if r.Tiers["azurerm_subnet.s"] != TierParent {
+		t.Errorf("tier %s", r.Tiers["azurerm_subnet.s"])
+	}
+	if len(r.Groups) != 1 || r.Groups[0] != rg {
+		t.Errorf("groups %v", r.Groups)
+	}
+}
+
+func TestChildOfNewParentIsScopedToGroup(t *testing.T) {
+	p := plan(t,
+		rc("azurerm_virtual_network", "azurerm_virtual_network.v", []string{"create"}, nil, map[string]any{"name": "v", "resource_group_name": "app"}),
+		rc("azurerm_subnet", "azurerm_subnet.s", []string{"create"}, nil,
+			map[string]any{"name": "s", "resource_group_name": "app", "virtual_network_name": "v"}))
+	r := Map(p, Target{sub})
+	g := grants(r)
+	if !strings.Contains(g, `{"Scope":"`+rg+`","Actions":["Microsoft.Network/virtualNetworks/subnets/write"]}`) {
+		t.Errorf("got %s", g)
+	}
+	if r.Tiers["azurerm_subnet.s"] != TierGroup {
+		t.Errorf("tier %s", r.Tiers["azurerm_subnet.s"])
+	}
+}
+
+// A parent given by ID: the new resource is scoped to it.
+func TestParentIDTemplate(t *testing.T) {
+	server := rg + "/providers/Microsoft.Sql/servers/db1"
+	p := plan(t, rc("azurerm_postgresql_flexible_server_firewall_rule", "azurerm_postgresql_flexible_server_firewall_rule.f", []string{"create"}, nil,
+		map[string]any{"name": "office", "server_id": rg + "/providers/Microsoft.DBforPostgreSQL/flexibleServers/pg"}))
+	r := Map(p, Target{sub})
+	if len(r.Problems) > 0 {
+		t.Fatal(r.Problems)
+	}
+	want := `[{"Scope":"` + rg + `/providers/Microsoft.DBforPostgreSQL/flexibleServers/pg","Actions":["Microsoft.DBforPostgreSQL/flexibleServers/firewallRules/write"]}]`
+	if g := grants(r); g != want {
+		t.Errorf("got %s\nwant %s", g, want)
+	}
+	// The parent attribute must name the right kind of resource.
+	p = plan(t, rc("azurerm_postgresql_flexible_server_firewall_rule", "azurerm_postgresql_flexible_server_firewall_rule.f", []string{"create"}, nil,
+		map[string]any{"name": "office", "server_id": server}))
+	if r := Map(p, Target{sub}); len(r.Problems) != 1 || len(r.Grants) != 0 {
+		t.Errorf("wrong parent type: want a problem, got %v / %v", r.Problems, r.Grants)
+	}
+}
+
+func TestUpdateChecksTheIDsType(t *testing.T) {
+	other := rg + "/providers/Microsoft.Network/virtualNetworks/v"
+	p := plan(t, rc("azurerm_network_security_group", "azurerm_network_security_group.n", []string{"update"},
+		map[string]any{"id": other}, map[string]any{"id": other}))
+	if r := Map(p, Target{sub}); len(r.Problems) != 1 || len(r.Grants) != 0 {
+		t.Errorf("want a problem, got %v / %v", r.Problems, r.Grants)
+	}
+}
+
+func TestOtherSubscriptionIsRefused(t *testing.T) {
+	id := "/subscriptions/00000000-0000-0000-0000-000000000002/resourceGroups/app/providers/Microsoft.Network/networkSecurityGroups/n"
+	p := plan(t, rc("azurerm_network_security_group", "azurerm_network_security_group.n", []string{"delete"}, map[string]any{"id": id}, nil))
+	if r := Map(p, Target{sub}); len(r.Problems) != 1 || len(r.Grants) != 0 {
+		t.Errorf("want a problem, got %v / %v", r.Problems, r.Grants)
+	}
+}
+
+func TestNamesCantChangeThePath(t *testing.T) {
+	for _, name := range []string{"a/b", "x?api-version=1", "..", "a#b", "a b"} {
+		p := plan(t, rc("azurerm_subnet", "azurerm_subnet.s", []string{"create"}, nil,
+			map[string]any{"name": "s", "resource_group_name": "app", "virtual_network_name": name}))
+		if r := Map(p, Target{sub}); len(r.Problems) == 0 || len(r.Grants) != 0 {
+			t.Errorf("%q: want a problem, got %v / %v", name, r.Problems, r.Grants)
+		}
+	}
+}
+
+func TestManagedIdentityReferenceFailsClosed(t *testing.T) {
+	uai := rg + "/providers/Microsoft.ManagedIdentity/userAssignedIdentities/i"
+	p := plan(t, rc("azurerm_data_factory", "azurerm_data_factory.r", []string{"create"}, nil,
+		map[string]any{"name": "r", "resource_group_name": "app",
+			"identity": []any{map[string]any{"type": "UserAssigned", "identity_ids": []any{uai}}}}))
+	r := Map(p, Target{sub})
+	if len(r.Problems) != 1 || !strings.Contains(r.Problems[0].Reason, "assign/action") {
+		t.Errorf("got %v", r.Problems)
+	}
+}
+
+// A network interface in an existing subnet needs subnets/join/action on
+// exactly that subnet, found anywhere in its planned values.
+func TestNestedLinkIsJoinedExactly(t *testing.T) {
+	subnet := rg + "/providers/Microsoft.Network/virtualNetworks/v/subnets/s"
+	p := plan(t, rc("azurerm_network_interface", "azurerm_network_interface.n", []string{"create"}, nil,
+		map[string]any{"name": "n", "resource_group_name": "app",
+			"ip_configuration": []any{map[string]any{"name": "ip", "subnet_id": subnet}}}))
+	r := Map(p, Target{sub})
+	if len(r.Problems) > 0 {
+		t.Fatal(r.Problems)
+	}
+	if g := grants(r); !strings.Contains(g, `{"Scope":"`+subnet+`","Actions":["Microsoft.Network/virtualNetworks/subnets/join/action"]}`) {
+		t.Errorf("got %s", g)
+	}
+}
+
+// A link to a resource created in the same plan, found through the
+// configuration, is granted on the nearest existing scope.
+func TestLinkToNewResourceViaConfig(t *testing.T) {
+	p := plan(t,
+		rc("azurerm_network_security_group", "azurerm_network_security_group.n", []string{"create"}, nil,
+			map[string]any{"name": "n", "resource_group_name": "app"}),
+		rc("azurerm_subnet_network_security_group_association", "azurerm_subnet_network_security_group_association.a", []string{"create"}, nil,
+			map[string]any{"subnet_id": rg + "/providers/Microsoft.Network/virtualNetworks/v/subnets/s"}))
+	p.ResourceChanges[1].Change.AfterUnknown = map[string]any{"network_security_group_id": true}
+	p.Configuration = &tfplan.Config{RootModule: tfplan.Module{Resources: []tfplan.ConfigResource{{
+		Address: "azurerm_subnet_network_security_group_association.a",
+		Expressions: map[string]json.RawMessage{"network_security_group_id": json.RawMessage(
+			`{"references":["azurerm_network_security_group.n.id","azurerm_network_security_group.n"]}`)},
+	}}}}
+	r := Map(p, Target{sub})
+	if len(r.Problems) > 0 {
+		t.Fatal(r.Problems)
+	}
+	if g := grants(r); !strings.Contains(g, `{"Scope":"`+rg+`","Actions":["Microsoft.Network/networkSecurityGroups/join/action"]}`) {
+		t.Errorf("got %s", g)
+	}
+}
+
+func TestAssociationDeleteNeverDeletesTheSubnet(t *testing.T) {
+	subnet := rg + "/providers/Microsoft.Network/virtualNetworks/v/subnets/s"
+	p := plan(t, rc("azurerm_subnet_nat_gateway_association", "azurerm_subnet_nat_gateway_association.a", []string{"delete"},
+		map[string]any{"id": subnet, "subnet_id": subnet, "nat_gateway_id": rg + "/providers/Microsoft.Network/natGateways/g"}, nil))
+	g := grants(Map(p, Target{sub}))
+	if strings.Contains(g, "/delete") || !strings.Contains(g, `{"Scope":"`+subnet+`","Actions":["Microsoft.Network/virtualNetworks/subnets/write"]}`) {
+		t.Errorf("got %s", g)
 	}
 }
 
