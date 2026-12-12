@@ -3,7 +3,7 @@
 package runner
 
 import (
-	"net"
+	"net/http"
 	"strings"
 	"time"
 )
@@ -61,11 +61,28 @@ func CleanEnv(base []string, region string, c *Creds) []string {
 // MetadataReachable reports whether the EC2 instance metadata service answers.
 // AWS_EC2_METADATA_DISABLED only stops SDKs that honour it; a malicious
 // provider can ignore it, so metadata must be blocked at the network or host.
-func MetadataReachable() bool {
-	c, err := net.DialTimeout("tcp", "169.254.169.254:80", 300*time.Millisecond)
-	if err != nil {
-		return false
+func MetadataReachable() bool { return metadataReachable(metadataBase) }
+
+const metadataBase = "http://169.254.169.254"
+
+// metadataReachable reports whether an AWS instance metadata service answers
+// at base. Other clouds use the same address (GitHub's hosted runners run on
+// Azure), so it checks for an AWS answer, not just an open port.
+func metadataReachable(base string) bool {
+	c := &http.Client{Timeout: 500 * time.Millisecond}
+	// IMDSv2: a token request.
+	req, _ := http.NewRequest(http.MethodPut, base+"/latest/api/token", nil)
+	req.Header.Set("X-aws-ec2-metadata-token-ttl-seconds", "60")
+	if resp, err := c.Do(req); err == nil {
+		resp.Body.Close()
+		if resp.StatusCode == http.StatusOK {
+			return true
+		}
 	}
-	c.Close()
-	return true
+	// IMDSv1: the credentials path, readable without a token.
+	if resp, err := c.Get(base + "/latest/meta-data/iam/security-credentials/"); err == nil {
+		resp.Body.Close()
+		return resp.StatusCode == http.StatusOK
+	}
+	return false
 }

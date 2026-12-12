@@ -22,6 +22,30 @@ asplanned exec --role arn:aws:iam::111122223333:role/apply --plan plan.tfplan --
   -- terraform apply plan.tfplan
 ```
 
+## In CI with OIDC
+
+`exec` can start from credentials an earlier step set up, or use an OIDC token itself.
+
+**Directly (one role).** asplanned assumes `--role` with the OIDC token and the plan's session policy in one step:
+
+```yaml
+permissions:
+  id-token: write
+  contents: read
+steps:
+  # terraform plan needs its own read-only credentials, for example from
+  # aws-actions/configure-aws-credentials with a read-only role.
+  - run: |
+      asplanned exec --github-oidc --role arn:aws:iam::111122223333:role/apply \
+        --plan plan.tfplan --region eu-west-1 -- terraform apply plan.tfplan
+```
+
+For other CI systems, write the token to a file and use `--web-identity-token-file FILE`. The file is read again each time, so platforms that refresh it keep working. The apply role's trust policy must allow your OIDC provider, limited to the repository and branch that may apply. GitHub repositories may use the newer subject format with IDs (`repo:OWNER@ID/REPO@ID:ref:refs/heads/main`); if AWS refuses the token, CloudTrail's failed `AssumeRoleWithWebIdentity` event shows the exact subject GitHub sent.
+
+**Through a launcher role.** If an earlier step already assumed a role (for example with `aws-actions/configure-aws-credentials`), leave out the OIDC flags. asplanned uses those credentials to assume `--role`. Keep the launcher role read-only plus `sts:AssumeRole` on the apply role, because `terraform plan` runs providers with its credentials. AWS limits sessions to 1 hour when one role assumes another.
+
+Either way, the OIDC token variables (`ACTIONS_ID_TOKEN_REQUEST_*`) and all `AWS_*` variables are removed before Terraform starts, so a provider can't get its own token or broader credentials. For large plans, asplanned uses a short unscoped session of the apply role, inside its own process only, to create and delete the temporary policies.
+
 ## How tightly each resource is limited
 
 asplanned works with about 1,580 AWS resource types, in two tiers. It tells you which tier each resource in your plan got.

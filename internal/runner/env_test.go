@@ -1,6 +1,8 @@
 package runner
 
 import (
+	"net/http"
+	"net/http/httptest"
 	"slices"
 	"strings"
 	"testing"
@@ -32,5 +34,38 @@ func TestCleanEnvWithoutCreds(t *testing.T) {
 		if strings.HasPrefix(kv, "AWS_ACCESS_KEY_ID") || strings.HasPrefix(kv, "AWS_SECRET_ACCESS_KEY") {
 			t.Errorf("unexpected %s", kv)
 		}
+	}
+}
+
+func TestMetadataReachableOnlyForAWS(t *testing.T) {
+	aws := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPut && r.URL.Path == "/latest/api/token" {
+			w.Write([]byte("token"))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer aws.Close()
+	if !metadataReachable(aws.URL) {
+		t.Error("AWS IMDSv2 should be detected")
+	}
+	v1 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/latest/meta-data/iam/security-credentials/" {
+			w.Write([]byte("role"))
+			return
+		}
+		w.WriteHeader(http.StatusForbidden)
+	}))
+	defer v1.Close()
+	if !metadataReachable(v1.URL) {
+		t.Error("AWS IMDSv1 should be detected")
+	}
+	// Azure's metadata service answers 400 without its own header.
+	azure := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadRequest)
+	}))
+	defer azure.Close()
+	if metadataReachable(azure.URL) {
+		t.Error("a non-AWS metadata service shouldn't trigger the warning")
 	}
 }

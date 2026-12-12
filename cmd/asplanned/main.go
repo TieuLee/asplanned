@@ -35,7 +35,7 @@ Usage:
   asplanned policy [--region R] [--account ID] [--boundary ARN] plan.json
       Print the session policy the plan needs. Use - to read stdin.
 
-  asplanned exec --role ARN --plan plan.tfplan [--region R] [--duration 1h] [--boundary ARN] [--dry-run] -- terraform apply plan.tfplan
+  asplanned exec --role ARN --plan plan.tfplan [--region R] [--duration 1h] [--boundary ARN] [--github-oidc | --web-identity-token-file F] [--dry-run] -- terraform apply plan.tfplan
       Assume ARN with a session policy limited to the plan, then run the command
       with only those credentials.
 
@@ -131,6 +131,8 @@ func cmdExec(args []string) error {
 	region := fs.String("region", os.Getenv("AWS_REGION"), "AWS region")
 	dryRun := fs.Bool("dry-run", false, "print the session policy and stop")
 	boundary := fs.String("boundary", "", "permissions boundary policy ARN that every role the plan touches must have")
+	tokenFile := fs.String("web-identity-token-file", "", "assume --role directly with the OIDC token in this file, instead of current AWS credentials")
+	githubOIDC := fs.Bool("github-oidc", false, "assume --role directly with a GitHub Actions OIDC token (needs permissions: id-token: write)")
 	duration := fs.Duration("duration", time.Hour, "how long the scoped credentials last (15m to the role's maximum; 1h at most when assuming from another role)")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -141,6 +143,9 @@ func cmdExec(args []string) error {
 	}
 	if *role == "" || *planFile == "" || *region == "" {
 		return errors.New("exec needs --role, --plan and --region (or AWS_REGION)")
+	}
+	if *tokenFile != "" && *githubOIDC {
+		return errors.New("use --web-identity-token-file or --github-oidc, not both")
 	}
 	if len(cmdArgs) == 0 && !*dryRun {
 		return errors.New("exec needs a command after --, for example: -- terraform apply plan.tfplan")
@@ -177,9 +182,18 @@ func cmdExec(args []string) error {
 		fmt.Fprintln(os.Stderr, "asplanned: warning: the EC2 instance metadata service is reachable. A malicious provider could use it to get the instance role's credentials. Block it for this job.")
 	}
 	ctx := context.Background()
+	sum := sha256.Sum256(append(b, []byte(time.Now().String())...))
+	runID := hex.EncodeToString(sum[:5])
+	var as runner.Assumer = runner.FromRole{Role: *role, Region: *region, RunID: runID}
+	switch {
+	case *githubOIDC:
+		as = runner.FromWebIdentity{Role: *role, Region: *region, RunID: runID, Token: runner.GitHubToken()}
+	case *tokenFile != "":
+		as = runner.FromWebIdentity{Role: *role, Region: *region, RunID: runID, Token: runner.FileToken(*tokenFile)}
+	}
 	var creds *runner.Creds
 	if len(b) <= policy.MaxInlineChars {
-		creds, err = runner.AssumeScoped(ctx, *role, *region, string(b), *duration)
+		creds, err = as.Scoped(ctx, string(b), nil, *duration)
 		if err != nil {
 			return err
 		}
@@ -192,10 +206,8 @@ func cmdExec(args []string) error {
 		for i := range parts {
 			docs[i] = parts[i]
 		}
-		sum := sha256.Sum256(append(b, []byte(time.Now().String())...))
-		runID := hex.EncodeToString(sum[:5])
 		fmt.Fprintf(os.Stderr, "asplanned: policy is %d characters; creating %d temporary managed policies under %s\n", len(b), len(parts), runner.ManagedPath)
-		tp, err := runner.CreateTempPolicies(ctx, *region, runID, docs)
+		tp, err := runner.CreateTempPolicies(ctx, as.Base, runID, docs)
 		defer func() {
 			if derr := tp.Delete(context.Background()); derr != nil {
 				fmt.Fprintln(os.Stderr, "asplanned: warning:", derr)
@@ -206,7 +218,7 @@ func cmdExec(args []string) error {
 		if err != nil {
 			return err
 		}
-		creds, err = runner.AssumeWithManaged(ctx, *role, *region, runID, tp.ARNs, *duration)
+		creds, err = as.Scoped(ctx, "", tp.ARNs, *duration)
 		if err != nil {
 			return err
 		}

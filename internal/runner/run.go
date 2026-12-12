@@ -2,17 +2,9 @@ package runner
 
 import (
 	"bytes"
-	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"fmt"
 	"os"
 	"os/exec"
-	"time"
-
-	"github.com/aws/aws-sdk-go-v2/aws"
-	"github.com/aws/aws-sdk-go-v2/config"
-	"github.com/aws/aws-sdk-go-v2/service/sts"
 )
 
 // ShowJSON runs `<tf> show -json <planFile>` with no credentials at all.
@@ -27,27 +19,6 @@ func ShowJSON(tf, planFile, region string) ([]byte, error) {
 		return nil, fmt.Errorf("%s show -json %s: %v: %s", tf, planFile, err, errb.String())
 	}
 	return out.Bytes(), nil
-}
-
-// AssumeScoped assumes roleARN with the session policy, using the caller's
-// default credentials, for duration d.
-func AssumeScoped(ctx context.Context, roleARN, region, policyJSON string, d time.Duration) (*Creds, error) {
-	cfg, err := config.LoadDefaultConfig(ctx, config.WithRegion(region))
-	if err != nil {
-		return nil, fmt.Errorf("loading AWS credentials: %w", err)
-	}
-	sum := sha256.Sum256([]byte(policyJSON))
-	out, err := sts.NewFromConfig(cfg).AssumeRole(ctx, &sts.AssumeRoleInput{
-		RoleArn:         aws.String(roleARN),
-		RoleSessionName: aws.String("asplanned-" + hex.EncodeToString(sum[:6])),
-		Policy:          aws.String(policyJSON),
-		DurationSeconds: aws.Int32(int32(d.Seconds())),
-	})
-	if err != nil {
-		return nil, fmt.Errorf("assuming %s with the plan's session policy: %w", roleARN, err)
-	}
-	c := out.Credentials
-	return &Creds{aws.ToString(c.AccessKeyId), aws.ToString(c.SecretAccessKey), aws.ToString(c.SessionToken)}, nil
 }
 
 // Run starts the command with a clean environment holding only creds.

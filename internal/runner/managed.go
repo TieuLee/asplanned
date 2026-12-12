@@ -3,18 +3,13 @@ package runner
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
-	"strings"
-	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/iam"
 	iamtypes "github.com/aws/aws-sdk-go-v2/service/iam/types"
-	"github.com/aws/aws-sdk-go-v2/service/sts"
-	ststypes "github.com/aws/aws-sdk-go-v2/service/sts/types"
 )
 
 // ManagedPath is the IAM path asplanned's temporary policies use. The identity
@@ -24,24 +19,25 @@ const ManagedPath = "/asplanned/"
 
 // TempPolicies are managed policies created for one run.
 type TempPolicies struct {
-	client *iam.Client
-	ARNs   []string
+	base func(context.Context) (aws.Config, error)
+	ARNs []string
 }
 
 // CreateTempPolicies creates one managed policy per document, named after the
-// run. Call Delete when the run ends.
-func CreateTempPolicies(ctx context.Context, region, runID string, docs []any) (*TempPolicies, error) {
-	cfg, err := config.LoadDefaultConfig(ctx, config.WithRegion(region))
+// run, using base for credentials. Call Delete when the run ends.
+func CreateTempPolicies(ctx context.Context, base func(context.Context) (aws.Config, error), runID string, docs []any) (*TempPolicies, error) {
+	tp := &TempPolicies{base: base}
+	cfg, err := base(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("loading AWS credentials: %w", err)
+		return tp, err
 	}
-	tp := &TempPolicies{client: iam.NewFromConfig(cfg)}
+	client := iam.NewFromConfig(cfg)
 	for i, d := range docs {
 		b, err := json.Marshal(d)
 		if err != nil {
 			return tp, err
 		}
-		out, err := tp.client.CreatePolicy(ctx, &iam.CreatePolicyInput{
+		out, err := client.CreatePolicy(ctx, &iam.CreatePolicyInput{
 			PolicyName:     aws.String(fmt.Sprintf("asplanned-%s-%d", runID, i+1)),
 			Path:           aws.String(ManagedPath),
 			PolicyDocument: aws.String(string(b)),
@@ -49,62 +45,33 @@ func CreateTempPolicies(ctx context.Context, region, runID string, docs []any) (
 			Tags:           []iamtypes.Tag{{Key: aws.String("asplanned-run"), Value: aws.String(runID)}},
 		})
 		if err != nil {
-			return tp, fmt.Errorf("creating temporary policy %d of %d (the identity running asplanned needs iam:CreatePolicy on policy%s*): %w", i+1, len(docs), ManagedPath, err)
+			return tp, fmt.Errorf("creating temporary policy %d of %d (asplanned needs iam:CreatePolicy on policy%s*): %w", i+1, len(docs), ManagedPath, err)
 		}
 		tp.ARNs = append(tp.ARNs, aws.ToString(out.Policy.Arn))
 	}
 	return tp, nil
 }
 
-// Delete removes the temporary policies. It keeps going after errors and
-// returns the first one.
+// Delete removes the temporary policies with fresh base credentials (the run
+// may have outlasted the ones used to create them). It keeps going after
+// errors and returns the first one. Leftover policies grant nothing on their
+// own, since nothing is attached to them.
 func (tp *TempPolicies) Delete(ctx context.Context) error {
-	if tp == nil {
+	if tp == nil || len(tp.ARNs) == 0 {
 		return nil
 	}
+	cfg, err := tp.base(ctx)
+	if err != nil {
+		return fmt.Errorf("deleting temporary policies %v: %w", tp.ARNs, err)
+	}
+	client := iam.NewFromConfig(cfg)
 	var first error
 	for _, a := range tp.ARNs {
-		if _, err := tp.client.DeletePolicy(ctx, &iam.DeletePolicyInput{PolicyArn: aws.String(a)}); err != nil && first == nil {
+		if _, err := client.DeletePolicy(ctx, &iam.DeletePolicyInput{PolicyArn: aws.String(a)}); err != nil && first == nil {
 			first = fmt.Errorf("deleting temporary policy %s: %w", a, err)
 		}
 	}
 	return first
-}
-
-// AssumeWithManaged assumes roleARN limited to the given managed policies.
-// New IAM policies take a few seconds to be usable, so it retries for up to a
-// minute while STS says a policy doesn't exist yet.
-func AssumeWithManaged(ctx context.Context, roleARN, region, runID string, policyARNs []string, d time.Duration) (*Creds, error) {
-	cfg, err := config.LoadDefaultConfig(ctx, config.WithRegion(region))
-	if err != nil {
-		return nil, fmt.Errorf("loading AWS credentials: %w", err)
-	}
-	var pas []ststypes.PolicyDescriptorType
-	for _, a := range policyARNs {
-		pas = append(pas, ststypes.PolicyDescriptorType{Arn: aws.String(a)})
-	}
-	client := sts.NewFromConfig(cfg)
-	deadline := time.Now().Add(time.Minute)
-	for {
-		out, err := client.AssumeRole(ctx, &sts.AssumeRoleInput{
-			RoleArn:         aws.String(roleARN),
-			RoleSessionName: aws.String("asplanned-" + runID),
-			PolicyArns:      pas,
-			DurationSeconds: aws.Int32(int32(d.Seconds())),
-		})
-		if err == nil {
-			c := out.Credentials
-			return &Creds{aws.ToString(c.AccessKeyId), aws.ToString(c.SecretAccessKey), aws.ToString(c.SessionToken)}, nil
-		}
-		if !strings.Contains(err.Error(), "does not match an existing") || time.Now().After(deadline) {
-			return nil, fmt.Errorf("assuming %s with the plan's session policies: %w", roleARN, err)
-		}
-		select {
-		case <-ctx.Done():
-			return nil, errors.Join(err, ctx.Err())
-		case <-time.After(3 * time.Second):
-		}
-	}
 }
 
 // IAMClient returns an IAM client that uses the scoped credentials. The
