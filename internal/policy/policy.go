@@ -44,6 +44,9 @@ var readActions = map[string][]string{
 	"lambda":         {"lambda:Get*", "lambda:List*"},
 	"ecr":            {"ecr:Describe*", "ecr:Get*", "ecr:List*"},
 	"ssm":            {"ssm:Describe*", "ssm:GetParameter*", "ssm:List*"},
+	"events":         {"events:Describe*", "events:List*"},
+	"states":         {"states:Describe*", "states:List*", "states:ValidateStateMachineDefinition"},
+	"ecs":            {"ecs:Describe*", "ecs:List*"},
 	"secretsmanager": {"secretsmanager:DescribeSecret", "secretsmanager:GetResourcePolicy", "secretsmanager:List*"},
 }
 

@@ -1,0 +1,32 @@
+# Builds release archives when a version tag is pushed, records build
+# provenance for them, and creates a draft release. The maintainer then runs
+# scripts/sign-release.sh, which signs SHA256SUMS and publishes the release.
+name: release
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: write      # create the draft release
+  id-token: write      # sign the provenance attestation
+  attestations: write  # store it
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - run: go vet ./... && go test ./...
+      - run: scripts/build-release.sh "$GITHUB_REF_NAME" dist
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: "dist/*.tar.gz, dist/*.zip"
+      - name: Create draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          pre=""; case "$GITHUB_REF_NAME" in *-*) pre="--prerelease" ;; esac
+          gh release create "$GITHUB_REF_NAME" --draft $pre --verify-tag \
+            --title "asplanned $GITHUB_REF_NAME" --notes "Draft: notes and signature to follow." \
+            dist/*.tar.gz dist/*.zip dist/SHA256SUMS

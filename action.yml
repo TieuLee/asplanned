@@ -1,0 +1,18 @@
+name: asplanned
+description: Install asplanned, which runs terraform apply with AWS credentials limited to the reviewed plan.
+author: geek0ps
+branding:
+  icon: shield
+  color: green
+inputs:
+  version:
+    description: Release to install, such as v0.1.0-alpha.3, or "latest".
+    default: latest
+runs:
+  using: composite
+  steps:
+    - name: Install asplanned
+      shell: bash
+      run: |
+        "$GITHUB_ACTION_PATH/scripts/install.sh" "${{ inputs.version }}" "$RUNNER_TEMP/asplanned-bin"
+        echo "$RUNNER_TEMP/asplanned-bin" >> "$GITHUB_PATH"

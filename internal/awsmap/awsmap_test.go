@@ -215,7 +215,7 @@ func TestGuarded(t *testing.T) {
 }
 
 func TestSensitiveTypesFailClosed(t *testing.T) {
-	for _, typ := range []string{"aws_iam_user", "aws_iam_access_key", "aws_iam_instance_profile", "aws_cloudtrail", "aws_organizations_account", "aws_guardduty_detector"} {
+	for _, typ := range []string{"aws_iam_user", "aws_iam_access_key", "aws_iam_user_policy", "aws_cloudtrail", "aws_organizations_account", "aws_guardduty_detector"} {
 		p := parse(t, `{"format_version":"1.2","resource_changes":[{"address":"`+typ+`.x","mode":"managed","type":"`+typ+`","name":"x",
 			"provider_name":"registry.terraform.io/hashicorp/aws","change":{"actions":["create"],"after":{"name":"n"},"after_unknown":{}}}]}`)
 		r := Map(p, target)

@@ -32,10 +32,10 @@ var version = "dev"
 const usage = `asplanned: Terraform applies exactly as planned.
 
 Usage:
-  asplanned policy [--region R] [--account ID] [--boundary ARN] plan.json
+  asplanned policy [--region R] [--account ID] [--boundary ARN] [--tag KEY=VALUE] plan.json
       Print the session policy the plan needs. Use - to read stdin.
 
-  asplanned exec --role ARN --plan plan.tfplan [--region R] [--duration 1h] [--boundary ARN] [--github-oidc | --web-identity-token-file F] [--dry-run] -- terraform apply plan.tfplan
+  asplanned exec --role ARN --plan plan.tfplan [--region R] [--duration 1h] [--boundary ARN] [--tag KEY=VALUE] [--github-oidc | --web-identity-token-file F] [--dry-run] -- terraform apply plan.tfplan
       Assume ARN with a session policy limited to the plan, then run the command
       with only those credentials.
 
@@ -86,6 +86,7 @@ func cmdPolicy(args []string) error {
 	account := fs.String("account", "", "AWS account ID the plan applies to")
 	partition := fs.String("partition", "aws", "AWS partition")
 	boundary := fs.String("boundary", "", "permissions boundary policy ARN that every role the plan touches must have")
+	tagFlag := fs.String("tag", "", "KEY=VALUE tag that resources without exact ARNs must carry; their writes are limited to resources with it")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -108,7 +109,11 @@ func cmdPolicy(args []string) error {
 	if err != nil {
 		return err
 	}
-	doc, _, err := build(p, awsmap.Target{Partition: *partition, Region: *region, Account: *account, Boundary: *boundary})
+	tag, err := parseTag(*tagFlag)
+	if err != nil {
+		return err
+	}
+	doc, _, err := build(p, awsmap.Target{Partition: *partition, Region: *region, Account: *account, Boundary: *boundary, Tag: tag})
 	if err != nil {
 		return err
 	}
@@ -131,6 +136,7 @@ func cmdExec(args []string) error {
 	region := fs.String("region", os.Getenv("AWS_REGION"), "AWS region")
 	dryRun := fs.Bool("dry-run", false, "print the session policy and stop")
 	boundary := fs.String("boundary", "", "permissions boundary policy ARN that every role the plan touches must have")
+	tagFlag := fs.String("tag", "", "KEY=VALUE tag that resources without exact ARNs must carry; their writes are limited to resources with it")
 	tokenFile := fs.String("web-identity-token-file", "", "assume --role directly with the OIDC token in this file, instead of current AWS credentials")
 	githubOIDC := fs.Bool("github-oidc", false, "assume --role directly with a GitHub Actions OIDC token (needs permissions: id-token: write)")
 	duration := fs.Duration("duration", time.Hour, "how long the scoped credentials last (15m to the role's maximum; 1h at most when assuming from another role)")
@@ -157,7 +163,8 @@ func cmdExec(args []string) error {
 
 	tf := "terraform"
 	if len(cmdArgs) > 0 {
-		if b := filepath.Base(cmdArgs[0]); b == "terraform" || b == "tofu" {
+		// Also versioned names, such as terraform1.9.0 in Atlantis.
+		if b := strings.TrimSuffix(filepath.Base(cmdArgs[0]), ".exe"); strings.HasPrefix(b, "terraform") || strings.HasPrefix(b, "tofu") {
 			tf = cmdArgs[0]
 		}
 	}
@@ -169,7 +176,11 @@ func cmdExec(args []string) error {
 	if err != nil {
 		return err
 	}
-	doc, res, err := build(p, awsmap.Target{Partition: partition, Region: *region, Account: account, Boundary: *boundary})
+	tag, err := parseTag(*tagFlag)
+	if err != nil {
+		return err
+	}
+	doc, res, err := build(p, awsmap.Target{Partition: partition, Region: *region, Account: account, Boundary: *boundary, Tag: tag})
 	if err != nil {
 		return err
 	}
@@ -222,6 +233,9 @@ func cmdExec(args []string) error {
 		if err != nil {
 			return err
 		}
+		if err := runner.WaitUsable(ctx, *region, creds); err != nil {
+			return err
+		}
 	}
 	// Ctrl-C goes to Terraform too (same process group). asplanned keeps
 	// running so it can delete temporary policies after Terraform stops.
@@ -272,16 +286,23 @@ func build(p *tfplan.Plan, t awsmap.Target) (policy.Document, awsmap.Result, err
 		}
 		return policy.Document{}, res, errors.New(b.String())
 	}
-	var exact, loose []string
+	var exact, tagged, loose []string
 	for addr, tier := range res.Tiers {
-		if tier == awsmap.TierExact {
+		switch tier {
+		case awsmap.TierExact:
 			exact = append(exact, addr)
-		} else {
+		case awsmap.TierTagged:
+			tagged = append(tagged, addr)
+		default:
 			loose = append(loose, addr)
 		}
 	}
+	sort.Strings(tagged)
 	sort.Strings(loose)
-	fmt.Fprintf(os.Stderr, "asplanned: %d resources limited to exact ARNs, %d limited to actions only\n", len(exact), len(loose))
+	fmt.Fprintf(os.Stderr, "asplanned: %d resources limited to exact ARNs, %d by tag, %d to actions only\n", len(exact), len(tagged), len(loose))
+	for _, a := range tagged {
+		fmt.Fprintf(os.Stderr, "  by tag (only resources with the tag, where AWS supports it): %s\n", a)
+	}
 	for _, a := range loose {
 		fmt.Fprintf(os.Stderr, "  actions only (any resource of this kind): %s\n", a)
 	}
@@ -310,4 +331,16 @@ func versionString() string {
 		return bi.Main.Version
 	}
 	return version
+}
+
+// parseTag reads --tag KEY=VALUE.
+func parseTag(s string) (awsmap.Tag, error) {
+	if s == "" {
+		return awsmap.Tag{}, nil
+	}
+	k, v, ok := strings.Cut(s, "=")
+	if !ok || k == "" || v == "" {
+		return awsmap.Tag{}, fmt.Errorf("--tag must be KEY=VALUE, got %q", s)
+	}
+	return awsmap.Tag{Key: k, Value: v}, nil
 }

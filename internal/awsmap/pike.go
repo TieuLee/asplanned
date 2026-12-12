@@ -106,9 +106,21 @@ func pikeActions(rc tfplan.ResourceChange, op tfplan.Op) ([]string, bool) {
 	}
 	if op != tfplan.OpDelete {
 		for attr, extra := range attrs {
-			if isSet(rc.Change.After[attr]) || rc.Change.AfterUnknown[attr] == true {
+			set := isSet(rc.Change.After[attr]) || rc.Change.AfterUnknown[attr] == true
+			// Tags from the provider's default_tags only show in tags_all.
+			if attr == "tags" {
+				set = set || isSet(rc.Change.After["tags_all"]) || rc.Change.AfterUnknown["tags_all"] == true
+			}
+			if set {
 				acts = append(acts, extra...)
 			}
+		}
+	}
+	// EC2 resources are tagged with ec2:CreateTags, which pike doesn't list
+	// for every EC2 type.
+	if op != tfplan.OpDelete && strings.HasPrefix(rc.Type, "aws_") && hasEC2Write(acts) {
+		if _, taggable, _ := tagsAll(rc, op); taggable {
+			acts = append(acts, "ec2:CreateTags", "ec2:DeleteTags")
 		}
 	}
 	// Terraform reads a resource on every operation (refreshing, and waiting
@@ -161,6 +173,15 @@ func isRemoval(action string) bool {
 	_, verb, _ := strings.Cut(action, ":")
 	for _, v := range removalVerbs {
 		if strings.HasPrefix(verb, v) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasEC2Write(acts []string) bool {
+	for _, a := range acts {
+		if strings.HasPrefix(a, "ec2:") && !IsRead(a) {
 			return true
 		}
 	}

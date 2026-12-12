@@ -1,0 +1,48 @@
+# asplanned with Atlantis
+
+Atlantis runs `terraform apply` with its server's credentials. With a custom
+workflow, it can run the apply through asplanned instead, so the apply can only
+make the changes in the plan the pull request showed.
+
+## Credentials
+
+- **Atlantis server role:** read-only access (for `terraform plan`), plus
+  `sts:AssumeRole` on the apply role. If plans are large, also
+  `iam:CreatePolicy` and `iam:DeletePolicy` on
+  `arn:aws:iam::ACCOUNT:policy/asplanned/*`.
+- **Apply role:** the permissions applies may need. asplanned limits each
+  session to the plan, so this role is the upper limit, not what each apply
+  gets. Its trust policy allows the Atlantis server role.
+
+## Server-side repo config
+
+```yaml
+# repos.yaml
+repos:
+  - id: /.*/
+    workflow: asplanned
+workflows:
+  asplanned:
+    apply:
+      steps:
+        - run: >-
+            asplanned exec
+            --role arn:aws:iam::111122223333:role/apply
+            --plan $PLANFILE
+            --region eu-west-1
+            -- terraform apply -input=false $PLANFILE
+```
+
+This is the apply step from Atlantis's own custom workflow example, wrapped in
+`asplanned exec`. asplanned reads the plan with the same binary it runs (it
+also recognises versioned names like `terraform1.9.0`, and `tofu`). Add
+`--tag KEY=VALUE` or `--boundary ARN` as in the README.
+
+The plan step stays as it is. Install asplanned on the Atlantis server image
+(see the README for the Homebrew tap and signed binaries).
+
+## Status
+
+This setup follows Atlantis's custom workflow documentation; it hasn't yet been
+run against a live Atlantis server. If you try it, please open an issue with
+what happened.

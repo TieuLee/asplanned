@@ -19,6 +19,8 @@ type Target struct {
 	// Boundary, if set, is a permissions boundary policy ARN every role the
 	// plan creates or gives permissions to must have.
 	Boundary string
+	// Tag, if set, limits actions-only resources to ones carrying this tag.
+	Tag Tag
 }
 
 // Grant is a set of actions allowed on a set of resources, optionally with an
@@ -38,6 +40,9 @@ const (
 	// TierActions: actions limited to the ones the resource type needs, on
 	// any resource. Action data comes from pike.
 	TierActions Tier = "actions-only"
+	// TierTagged: like actions-only, but writes are limited to resources in
+	// this account and region that carry the --tag tag, where AWS supports it.
+	TierTagged Tier = "tagged"
 )
 
 // Result is the outcome of mapping one plan.
@@ -168,7 +173,17 @@ func Map(p *tfplan.Plan, t Target) Result {
 						writes = append(writes, a)
 					}
 				}
-				if len(writes) > 0 {
+				if len(writes) > 0 && t.Tag.set() {
+					if err := checkTag(rc, op, t.Tag); err != nil {
+						res.Problems = append(res.Problems, Problem{rc.Address, err.Error()})
+						break
+					}
+					gs, notes := tagGrants(writes, t)
+					res.Grants = append(res.Grants, gs...)
+					for _, n := range notes {
+						res.Notes = append(res.Notes, Problem{rc.Address, n})
+					}
+				} else if len(writes) > 0 {
 					res.Grants = append(res.Grants, Grant{Actions: writes, Resources: []string{"*"}})
 				}
 				if passRole && op != tfplan.OpDelete {
@@ -180,6 +195,9 @@ func Map(p *tfplan.Plan, t Target) Result {
 					}
 				}
 				res.Tiers[rc.Address] = TierActions
+				if t.Tag.set() {
+					res.Tiers[rc.Address] = TierTagged
+				}
 				continue
 			}
 			c := ctx{p, rc, op, t}
@@ -333,6 +351,7 @@ var idAttrs = map[string]string{
 	"aws_ecr_repository":          "name",
 	"aws_ssm_parameter":           "name",
 	"aws_cloudwatch_metric_alarm": "alarm_name",
+	"aws_iam_instance_profile":    "name",
 }
 
 // derive works out attributes of a resource created in the same plan, so
@@ -370,10 +389,25 @@ var arnBuilders = map[string]func(m tfplan.ResourceChange, t Target) (string, bo
 	"aws_lambda_function":      named("function_name", "arn:%s:lambda:%s:%s:function:%s"),
 	"aws_ecr_repository":       named("name", "arn:%s:ecr:%s:%s:repository/%s"),
 	"aws_cloudwatch_log_group": named("name", "arn:%s:logs:%s:%s:log-group:%s"),
+	"aws_sfn_state_machine":    named("name", "arn:%s:states:%s:%s:stateMachine:%s"),
+	"aws_ecs_cluster":          named("name", "arn:%s:ecs:%s:%s:cluster/%s"),
+	"aws_iam_instance_profile": func(m tfplan.ResourceChange, t Target) (string, bool) { return iamARN(m, t, "instance-profile") },
+	"aws_cloudwatch_event_rule": func(m tfplan.ResourceChange, t Target) (string, bool) {
+		n, ok := m.Value(tfplan.OpCreate, "name")
+		return eventRuleARN(t, m.Change.After["event_bus_name"], n), ok
+	},
 	"aws_s3_bucket": func(m tfplan.ResourceChange, t Target) (string, bool) {
 		b, ok := m.Value(tfplan.OpCreate, "bucket")
 		return fmt.Sprintf("arn:%s:s3:::%s", t.Partition, b), ok
 	},
+}
+
+func eventRuleARN(t Target, bus any, name string) string {
+	b, _ := bus.(string)
+	if b == "" || b == "default" {
+		return fmt.Sprintf("arn:%s:events:%s:%s:rule/%s", t.Partition, t.Region, t.Account, name)
+	}
+	return fmt.Sprintf("arn:%s:events:%s:%s:rule/%s/%s", t.Partition, t.Region, t.Account, b, name)
 }
 
 func named(key, format string) func(tfplan.ResourceChange, Target) (string, bool) {
@@ -426,6 +460,27 @@ func (c ctx) roleARN(nameKey string) (string, error) {
 		return "", err
 	}
 	return fmt.Sprintf("arn:%s:iam::%s:role%s%s", c.t.Partition, c.t.Account, c.optional("path", "/"), name), nil
+}
+
+// passRoleIfSet allows passing the role in key to service, if key is set.
+func passRoleIfSet(key, service string) func(ctx) ([]Grant, error) {
+	return func(c ctx) ([]Grant, error) {
+		if c.op == tfplan.OpDelete {
+			return nil, nil
+		}
+		if v, set := c.rc.Change.After[key]; (!set || v == nil) && c.rc.Change.AfterUnknown[key] != true {
+			return nil, nil
+		}
+		role, err := c.need(key)
+		if err != nil {
+			return nil, err
+		}
+		return []Grant{{
+			Actions:   []string{"iam:PassRole"},
+			Resources: []string{role},
+			Condition: map[string]map[string][]string{"StringEquals": {"iam:PassedToService": {service}}},
+		}}, nil
+	}
 }
 
 // bucketSetting is a resource that changes one setting on an existing bucket.
@@ -595,6 +650,138 @@ var mappers = map[string]mapper{
 			return []string{fmt.Sprintf("arn:%s:iam::%s:policy%s%s", c.t.Partition, c.t.Account, c.optional("path", "/"), name)}, nil
 		},
 	},
+	"aws_s3_bucket_cors_configuration":            bucketSetting("s3:PutBucketCORS", "s3:PutBucketCORS"),
+	"aws_s3_bucket_website_configuration":         bucketSetting("s3:PutBucketWebsite", "s3:DeleteBucketWebsite"),
+	"aws_s3_bucket_logging":                       bucketSetting("s3:PutBucketLogging", "s3:PutBucketLogging"),
+	"aws_s3_bucket_notification":                  bucketSetting("s3:PutBucketNotification", "s3:PutBucketNotification"),
+	"aws_s3_bucket_acl":                           bucketSetting("s3:PutBucketAcl", "s3:PutBucketAcl"),
+	"aws_s3_bucket_request_payment_configuration": bucketSetting("s3:PutBucketRequestPayment", "s3:PutBucketRequestPayment"),
+	"aws_s3_object": {
+		create: []string{"s3:PutObject", "s3:PutObjectTagging", "s3:PutObjectAcl"},
+		update: []string{"s3:PutObject", "s3:PutObjectTagging", "s3:DeleteObjectTagging", "s3:PutObjectAcl"},
+		delete: []string{"s3:DeleteObject", "s3:DeleteObjectVersion"},
+		arns: func(c ctx) ([]string, error) {
+			b, err := c.need("bucket")
+			if err != nil {
+				return nil, err
+			}
+			k, err := c.need("key")
+			if err != nil {
+				return nil, err
+			}
+			return []string{fmt.Sprintf("arn:%s:s3:::%s/%s", c.t.Partition, b, strings.TrimPrefix(k, "/"))}, nil
+		},
+	},
+	"aws_sns_topic_policy": {
+		create: []string{"sns:SetTopicAttributes"},
+		update: []string{"sns:SetTopicAttributes"},
+		delete: []string{"sns:SetTopicAttributes"},
+		arns:   func(c ctx) ([]string, error) { a, err := c.need("arn"); return []string{a}, err },
+	},
+	"aws_ecr_repository_policy": {
+		create: []string{"ecr:SetRepositoryPolicy"},
+		update: []string{"ecr:SetRepositoryPolicy"},
+		delete: []string{"ecr:DeleteRepositoryPolicy"},
+		arns:   regional("ecr", "repository/", "repository"),
+	},
+	"aws_cloudwatch_log_metric_filter": {
+		create: []string{"logs:PutMetricFilter"},
+		update: []string{"logs:PutMetricFilter"},
+		delete: []string{"logs:DeleteMetricFilter"},
+		arns: func(c ctx) ([]string, error) {
+			name, err := c.need("log_group_name")
+			if err != nil {
+				return nil, err
+			}
+			base := fmt.Sprintf("arn:%s:logs:%s:%s:log-group:%s", c.t.Partition, c.t.Region, c.t.Account, name)
+			return []string{base, base + ":*"}, nil
+		},
+	},
+	"aws_lambda_permission": {
+		create: []string{"lambda:AddPermission"},
+		update: []string{"lambda:AddPermission", "lambda:RemovePermission"},
+		delete: []string{"lambda:RemovePermission"},
+		arns: func(c ctx) ([]string, error) {
+			fn, err := c.need("function_name")
+			if err != nil {
+				return nil, err
+			}
+			if !strings.HasPrefix(fn, "arn:") {
+				fn = fmt.Sprintf("arn:%s:lambda:%s:%s:function:%s", c.t.Partition, c.t.Region, c.t.Account, fn)
+			}
+			// A permission on an alias or version applies to function:NAME:QUALIFIER.
+			if q := c.optional("qualifier", ""); q != "" {
+				fn += ":" + q
+			}
+			return []string{fn}, nil
+		},
+	},
+	"aws_cloudwatch_event_rule": {
+		create: []string{"events:PutRule", "events:TagResource"},
+		update: []string{"events:PutRule", "events:TagResource", "events:UntagResource", "events:EnableRule", "events:DisableRule"},
+		delete: []string{"events:DeleteRule"},
+		arns: func(c ctx) ([]string, error) {
+			name, err := c.need("name")
+			if err != nil {
+				return nil, err
+			}
+			return []string{eventRuleARN(c.t, c.rc.Change.After["event_bus_name"], name)}, nil
+		},
+	},
+	"aws_cloudwatch_event_target": {
+		create: []string{"events:PutTargets"},
+		update: []string{"events:PutTargets", "events:RemoveTargets"},
+		delete: []string{"events:RemoveTargets"},
+		arns: func(c ctx) ([]string, error) {
+			name, err := c.need("rule")
+			if err != nil {
+				return nil, err
+			}
+			return []string{eventRuleARN(c.t, c.optional("event_bus_name", ""), name)}, nil
+		},
+		extra: passRoleIfSet("role_arn", "events.amazonaws.com"),
+	},
+	"aws_sfn_state_machine": {
+		create: []string{"states:CreateStateMachine", "states:TagResource"},
+		update: []string{"states:UpdateStateMachine", "states:TagResource", "states:UntagResource"},
+		delete: []string{"states:DeleteStateMachine"},
+		arns:   regional("states", "stateMachine:", "name"),
+		extra:  passRoleIfSet("role_arn", "states.amazonaws.com"),
+	},
+	"aws_ecs_cluster": {
+		create: []string{"ecs:CreateCluster", "ecs:TagResource", "ecs:PutClusterCapacityProviders"},
+		update: []string{"ecs:UpdateCluster", "ecs:UpdateClusterSettings", "ecs:TagResource", "ecs:UntagResource", "ecs:PutClusterCapacityProviders"},
+		delete: []string{"ecs:DeleteCluster"},
+		arns:   regional("ecs", "cluster/", "name"),
+	},
+	// An instance profile lets EC2 instances use a role, so adding a role is
+	// limited to the profile in the plan and passing only the role it names.
+	"aws_iam_instance_profile": {
+		create: []string{"iam:CreateInstanceProfile", "iam:TagInstanceProfile", "iam:AddRoleToInstanceProfile"},
+		update: []string{"iam:AddRoleToInstanceProfile", "iam:RemoveRoleFromInstanceProfile", "iam:TagInstanceProfile", "iam:UntagInstanceProfile"},
+		delete: []string{"iam:RemoveRoleFromInstanceProfile", "iam:DeleteInstanceProfile"},
+		arns: func(c ctx) ([]string, error) {
+			name, err := c.need("name")
+			if err != nil {
+				return nil, err
+			}
+			return []string{fmt.Sprintf("arn:%s:iam::%s:instance-profile%s%s", c.t.Partition, c.t.Account, c.optional("path", "/"), name)}, nil
+		},
+		extra: func(c ctx) ([]Grant, error) {
+			if c.op == tfplan.OpDelete {
+				return nil, nil
+			}
+			if _, set := c.rc.Change.After["role"]; !set && c.rc.Change.AfterUnknown["role"] != true {
+				return nil, nil
+			}
+			role, err := c.roleARN("role")
+			if err != nil {
+				return nil, err
+			}
+			return []Grant{{Actions: []string{"iam:PassRole"}, Resources: []string{role}}}, nil
+		},
+	},
+
 	// Attaching a policy is limited to the role and the exact policy in the
 	// plan, so a provider can't attach AdministratorAccess instead.
 	"aws_iam_role_policy_attachment": {

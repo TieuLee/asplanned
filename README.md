@@ -4,13 +4,34 @@
 
 asplanned limits the credentials used for `terraform apply` (or `tofu apply`) to the changes in the reviewed plan. Anything the plan didn't mention gets AccessDenied, even if a provider tries it.
 
-> **Status: early development.** `asplanned policy` and `asplanned exec` work. Real applies and destroys have run through `exec`, including an EKS cluster with a node group. Don't use it in production yet. v0.1 is planned for January 2027.
+> **Status: early development.** `asplanned policy` and `asplanned exec` work. Real applies, updates and destroys have run through `exec` with Terraform and OpenTofu, including an EKS cluster with a node group and a VPC limited by tag. Don't use it in production yet. v0.1 is planned for January 2027.
+
+## Install
+
+```bash
+# Homebrew
+brew tap geek0ps/asplanned https://github.com/geek0ps/asplanned
+brew install asplanned
+
+# Go
+go install github.com/geek0ps/asplanned/cmd/asplanned@latest
+```
+
+Or download a binary from [Releases](https://github.com/geek0ps/asplanned/releases). Each release has a `SHA256SUMS` file signed with the maintainer's SSH key, and, from v0.1.0-alpha.3, GitHub build provenance for every archive:
+
+```bash
+gh attestation verify asplanned_*_linux_amd64.tar.gz --repo geek0ps/asplanned
+```
+
+In GitHub Actions, use the action. It downloads the release for the runner and checks the signature and checksum:
+
+```yaml
+- uses: geek0ps/asplanned@v0.1.0-alpha.3
+```
 
 ## Try it
 
 ```bash
-go install github.com/geek0ps/asplanned/cmd/asplanned@latest
-
 terraform plan -out=plan.tfplan
 
 # See the session policy the plan needs, and how tightly each resource is limited
@@ -21,6 +42,8 @@ asplanned policy --region eu-west-1 --account 111122223333 plan.json
 asplanned exec --role arn:aws:iam::111122223333:role/apply --plan plan.tfplan --region eu-west-1 \
   -- terraform apply plan.tfplan
 ```
+
+OpenTofu works the same way: use `tofu` in place of `terraform`. For Atlantis, see [docs/atlantis.md](docs/atlantis.md).
 
 ## In CI with OIDC
 
@@ -33,6 +56,7 @@ permissions:
   id-token: write
   contents: read
 steps:
+  - uses: geek0ps/asplanned@v0.1.0-alpha.3
   # terraform plan needs its own read-only credentials, for example from
   # aws-actions/configure-aws-credentials with a read-only role.
   - run: |
@@ -48,10 +72,36 @@ Either way, the OIDC token variables (`ACTIONS_ID_TOKEN_REQUEST_*`) and all `AWS
 
 ## How tightly each resource is limited
 
-asplanned works with about 1,580 AWS resource types, in two tiers. It tells you which tier each resource in your plan got.
+asplanned works with about 1,560 AWS resource types, in up to three tiers. It tells you which tier each resource in your plan got.
 
-- **Exact (22 types):** writes are limited to the exact ARNs in the plan. These types are mapped by hand: S3 buckets and their settings, SQS, SNS, CloudWatch log groups and alarms, DynamoDB, Lambda, ECR, SSM parameters, Secrets Manager secrets, and IAM roles, policies and attachments. Lambda may only pass its own role, and an attachment may only attach the policy in the plan. Run `asplanned types` for the list.
-- **Actions only (about 1,560 types, including EKS, VPC, EC2, RDS and KMS):** writes are limited to the actions the resource type needs, on any resource of that kind. For example, a plan with an EKS cluster can create EKS clusters, but it can't create IAM users or touch S3. Run `asplanned types --all` for the list.
+- **Exact (38 types):** writes are limited to the exact ARNs in the plan. These types are mapped by hand: S3 buckets, their settings and objects; SQS; SNS topics and policies; CloudWatch log groups, metric filters and alarms; EventBridge rules and targets; DynamoDB; Lambda functions and permissions; Step Functions state machines; ECS clusters; ECR repositories and policies; SSM parameters; Secrets Manager secrets; and IAM roles, policies, attachments and instance profiles. A resource may only pass the role it names, and an attachment may only attach the policy in the plan. Run `asplanned types` for the list.
+- **By tag (with `--tag KEY=VALUE`):** for every other type, writes are limited to resources in this account and region that carry the tag. See below.
+- **Actions only (without `--tag`, about 1,520 types, including EKS, VPC, EC2, RDS and KMS):** writes are limited to the actions the resource type needs, on any resource of that kind. For example, a plan with an EKS cluster can create EKS clusters, but it can't create IAM users or touch S3. Run `asplanned types --all` for the list.
+
+### Limiting by tag
+
+Most resources get IDs AWS chooses (`vpc-0abc…`), so asplanned can't know their ARNs before the apply. A tag gives it something to check instead. Set the tag on every resource, usually with the provider's `default_tags`, and pass it to asplanned:
+
+```hcl
+provider "aws" {
+  default_tags { tags = { "managed-by" = "network-stack" } }
+}
+```
+
+```bash
+asplanned exec --tag managed-by=network-stack --role ... --plan plan.tfplan -- terraform apply plan.tfplan
+```
+
+Then, using AWS's own list of which actions support which conditions:
+
+- resources the apply creates must be created with the tag (`aws:RequestTag`);
+- resources it changes or deletes must already have it (`aws:ResourceTag`), so it can't touch resources other stacks own;
+- tags can only be added to resources that already have the tag, or, for EC2, while creating them, so the apply can't tag someone else's resource to take it over;
+- every pattern is limited to the run's account and region.
+
+asplanned checks the plan first: every created or changed resource must have the tag in `tags_all`, and every changed or deleted one must have had it before. Resources created before you added the tag need tagging once outside asplanned. Some actions can't be limited by tag (AWS doesn't support it for them); asplanned lists those as notes, and they stay limited to the account and region.
+
+Tested with a VPC, subnet, internet gateway, route table, routes and a security group with rules, created, updated and destroyed with Terraform and OpenTofu. In the same run, deleting an untagged VPC, creating a subnet in it, tagging it, and creating a VPC without the tag were all refused.
 
 For actions-only resources, some actions are too dangerous to allow on any resource:
 
@@ -122,6 +172,8 @@ This isn't theoretical. In September 2026 malicious look-alike providers were pu
 ## Credits
 
 The actions-only tier uses resource mappings from [pike](https://github.com/JamesWoolfenden/pike) by James Woolfenden (Apache-2.0). See [`third_party/pike`](third_party/pike) for the version and changes. asplanned adds a few fixes of its own on top (in `internal/awsmap/pike.go`), found by testing real applies.
+
+The tag tier uses AWS's [Service Authorization Reference](https://servicereference.us-east-1.amazonaws.com/) (which actions support which resources and condition keys), converted by `tools/gensar`.
 
 ## Licence
 

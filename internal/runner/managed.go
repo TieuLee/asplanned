@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/aws/aws-sdk-go-v2/service/sts"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/config"
@@ -83,4 +85,33 @@ func IAMClient(ctx context.Context, region string, c *Creds) (*iam.Client, error
 		return nil, err
 	}
 	return iam.NewFromConfig(cfg), nil
+}
+
+// WaitUsable waits until credentials whose session uses new managed policies
+// can make calls. STS hands out the session as soon as the policies exist,
+// but IAM can take some seconds more to apply them, and until then every call
+// is denied. The session policy always allows sts:GetCallerIdentity, so that
+// is the probe.
+func WaitUsable(ctx context.Context, region string, c *Creds) error {
+	cfg, err := config.LoadDefaultConfig(ctx, config.WithRegion(region),
+		config.WithCredentialsProvider(credentials.NewStaticCredentialsProvider(c.AccessKeyID, c.SecretAccessKey, c.SessionToken)))
+	if err != nil {
+		return err
+	}
+	client := sts.NewFromConfig(cfg)
+	deadline := time.Now().Add(time.Minute)
+	for {
+		_, err := client.GetCallerIdentity(ctx, &sts.GetCallerIdentityInput{})
+		if err == nil {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("the scoped credentials still can't be used after a minute: %w", err)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(2 * time.Second):
+		}
+	}
 }
