@@ -4,14 +4,20 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
+	"sort"
 	"strings"
+	"time"
 
 	"github.com/geek0ps/asplanned/internal/awsmap"
 	"github.com/geek0ps/asplanned/internal/policy"
@@ -31,7 +37,8 @@ Usage:
       Assume ARN with a session policy limited to the plan, then run the command
       with only those credentials.
 
-  asplanned types      List supported resource types.
+  asplanned types [--all]
+      List resource types limited to exact ARNs (--all adds the actions-only types).
   asplanned version
 `
 
@@ -48,6 +55,11 @@ func main() {
 		err = cmdExec(os.Args[2:])
 	case "types":
 		fmt.Println(strings.Join(awsmap.Supported(), "\n"))
+		if len(os.Args) > 2 && os.Args[2] == "--all" {
+			fmt.Println(strings.Join(awsmap.SupportedActionsOnly(), "\n"))
+		} else {
+			fmt.Fprintf(os.Stderr, "(plus %d actions-only types; use --all to list them)\n", len(awsmap.SupportedActionsOnly()))
+		}
 	case "version":
 		fmt.Println(version)
 	case "-h", "--help", "help":
@@ -93,11 +105,20 @@ func cmdPolicy(args []string) error {
 	if err != nil {
 		return err
 	}
-	pol, err := build(p, awsmap.Target{Partition: *partition, Region: *region, Account: *account})
-	if pol != "" {
-		fmt.Println(pol)
+	doc, err := build(p, awsmap.Target{Partition: *partition, Region: *region, Account: *account})
+	if err != nil {
+		return err
 	}
-	return err
+	b, _ := json.Marshal(doc)
+	fmt.Println(string(b))
+	if len(b) > policy.MaxInlineChars {
+		parts, err := policy.Split(doc)
+		if err != nil {
+			return err
+		}
+		fmt.Fprintf(os.Stderr, "asplanned: %d characters, over the %d-character inline limit; exec will use %d temporary managed policies\n", len(b), policy.MaxInlineChars, len(parts))
+	}
+	return nil
 }
 
 func cmdExec(args []string) error {
@@ -135,37 +156,91 @@ func cmdExec(args []string) error {
 	if err != nil {
 		return err
 	}
-	pol, err := build(p, awsmap.Target{Partition: partition, Region: *region, Account: account})
-	if *dryRun || err != nil {
-		if pol != "" {
-			fmt.Println(pol)
-		}
+	doc, err := build(p, awsmap.Target{Partition: partition, Region: *region, Account: account})
+	if err != nil {
 		return err
+	}
+	b, _ := json.Marshal(doc)
+	if *dryRun {
+		fmt.Println(string(b))
+		return nil
 	}
 	if runner.MetadataReachable() {
 		fmt.Fprintln(os.Stderr, "asplanned: warning: the EC2 instance metadata service is reachable. A malicious provider could use it to get the instance role's credentials. Block it for this job.")
 	}
-	creds, err := runner.AssumeScoped(context.Background(), *role, *region, pol)
-	if err != nil {
-		return err
+	ctx := context.Background()
+	var creds *runner.Creds
+	if len(b) <= policy.MaxInlineChars {
+		creds, err = runner.AssumeScoped(ctx, *role, *region, string(b))
+		if err != nil {
+			return err
+		}
+	} else {
+		parts, err := policy.Split(doc)
+		if err != nil {
+			return err
+		}
+		docs := make([]any, len(parts))
+		for i := range parts {
+			docs[i] = parts[i]
+		}
+		sum := sha256.Sum256(append(b, []byte(time.Now().String())...))
+		runID := hex.EncodeToString(sum[:5])
+		fmt.Fprintf(os.Stderr, "asplanned: policy is %d characters; creating %d temporary managed policies under %s\n", len(b), len(parts), runner.ManagedPath)
+		tp, err := runner.CreateTempPolicies(ctx, *region, runID, docs)
+		defer func() {
+			if derr := tp.Delete(context.Background()); derr != nil {
+				fmt.Fprintln(os.Stderr, "asplanned: warning:", derr)
+			} else if tp != nil && len(tp.ARNs) > 0 {
+				fmt.Fprintf(os.Stderr, "asplanned: deleted %d temporary policies\n", len(tp.ARNs))
+			}
+		}()
+		if err != nil {
+			return err
+		}
+		creds, err = runner.AssumeWithManaged(ctx, *role, *region, runID, tp.ARNs)
+		if err != nil {
+			return err
+		}
 	}
+	// Ctrl-C goes to Terraform too (same process group). asplanned keeps
+	// running so it can delete temporary policies after Terraform stops.
+	sig := make(chan os.Signal, 1)
+	signal.Notify(sig, os.Interrupt)
+	defer signal.Stop(sig)
 	fmt.Fprintf(os.Stderr, "asplanned: running %q with credentials limited to the plan\n", strings.Join(cmdArgs, " "))
 	return runner.Run(cmdArgs, *region, creds)
 }
 
-// build maps the plan and returns the compact policy. Any problem is an error:
-// asplanned fails closed.
-func build(p *tfplan.Plan, t awsmap.Target) (string, error) {
-	grants, problems := awsmap.Map(p, t)
-	if len(problems) > 0 {
+// build maps the plan and returns the policy document. Any problem is an
+// error: asplanned fails closed. It prints which tier each resource got.
+func build(p *tfplan.Plan, t awsmap.Target) (policy.Document, error) {
+	res := awsmap.Map(p, t)
+	if len(res.Problems) > 0 {
 		var b strings.Builder
 		b.WriteString("can't scope this plan:")
-		for _, pr := range problems {
+		for _, pr := range res.Problems {
 			b.WriteString("\n  - " + pr.String())
 		}
-		return "", errors.New(b.String())
+		return policy.Document{}, errors.New(b.String())
 	}
-	return policy.Compact(policy.Build(grants))
+	var exact, loose []string
+	for addr, tier := range res.Tiers {
+		if tier == awsmap.TierExact {
+			exact = append(exact, addr)
+		} else {
+			loose = append(loose, addr)
+		}
+	}
+	sort.Strings(loose)
+	fmt.Fprintf(os.Stderr, "asplanned: %d resources limited to exact ARNs, %d limited to actions only\n", len(exact), len(loose))
+	for _, a := range loose {
+		fmt.Fprintf(os.Stderr, "  actions only (any resource of this kind): %s\n", a)
+	}
+	for _, n := range res.Notes {
+		fmt.Fprintf(os.Stderr, "  note: %s\n", n)
+	}
+	return policy.Build(res.Grants, res.Reads), nil
 }
 
 // parseRoleARN returns the partition and account from arn:PARTITION:iam::ACCOUNT:role/NAME.

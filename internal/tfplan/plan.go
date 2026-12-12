@@ -182,12 +182,15 @@ func (p *Plan) references(rc ResourceChange, key string) []string {
 	return refs
 }
 
+// Deriver works out a referenced attribute of another resource in the plan,
+// for example the arn of a role whose name is known.
+type Deriver func(target ResourceChange, attr string) (string, bool)
+
 // Resolve returns a known value for key. If the plan shows it as unknown
 // because it refers to another resource created in the same plan (for example
-// bucket = aws_s3_bucket.b.id), Resolve follows the reference and returns the
-// other resource's known value. idAttr says which attribute holds a resource
-// type's id (for example "bucket" for aws_s3_bucket).
-func (p *Plan) Resolve(rc ResourceChange, op Op, key string, idAttr map[string]string) (string, bool) {
+// bucket = aws_s3_bucket.b.id), Resolve follows the reference and asks derive
+// for the other resource's attribute.
+func (p *Plan) Resolve(rc ResourceChange, op Op, key string, derive Deriver) (string, bool) {
 	if v, ok := rc.Value(op, key); ok {
 		return v, true
 	}
@@ -209,15 +212,7 @@ func (p *Plan) Resolve(rc ResourceChange, op Op, key string, idAttr map[string]s
 		if len(matches) != 1 {
 			continue // missing, or several instances: can't tell which one
 		}
-		m := matches[0]
-		if attr == "id" {
-			a, ok := idAttr[m.Type]
-			if !ok {
-				continue
-			}
-			attr = a
-		}
-		if v, ok := m.Value(OpCreate, attr); ok {
+		if v, ok := derive(matches[0], attr); ok {
 			return v, true
 		}
 	}

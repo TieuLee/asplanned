@@ -20,7 +20,12 @@ const refPlan = `{"format_version":"1.2",
   "module_calls":{"app":{"module":{"resources":[
    {"address":"aws_s3_bucket_versioning.v","expressions":{"bucket":{"references":["aws_s3_bucket.b.id","aws_s3_bucket.b"]}}}]}}}}}}`
 
-var ids = map[string]string{"aws_s3_bucket": "bucket"}
+var ids Deriver = func(m ResourceChange, attr string) (string, bool) {
+	if attr == "id" && m.Type == "aws_s3_bucket" {
+		attr = "bucket"
+	}
+	return m.Value(OpCreate, attr)
+}
 
 func parse(t *testing.T) *Plan {
 	p, err := Parse(strings.NewReader(refPlan))

@@ -2,3 +2,10 @@ stack/.terraform/
 stack/.terraform.lock.hcl
 stack/*.tfplan
 stack/*.tfstate*
+stack-more/.terraform/
+stack-more/.terraform.lock.hcl
+stack-more/*.tfplan
+stack-more/fn.zip
+stack-eks/.terraform/
+stack-eks/.terraform.lock.hcl
+stack-eks/*.tfplan
