@@ -15,6 +15,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"runtime/debug"
 	"sort"
 	"strings"
 	"time"
@@ -62,7 +63,7 @@ func main() {
 			fmt.Fprintf(os.Stderr, "(plus %d actions-only types; use --all to list them)\n", len(awsmap.SupportedActionsOnly()))
 		}
 	case "version":
-		fmt.Println(version)
+		fmt.Println(versionString())
 	case "-h", "--help", "help":
 		fmt.Print(usage)
 	default:
@@ -285,4 +286,16 @@ func parseRoleARN(a string) (string, string, error) {
 		return "", "", fmt.Errorf("--role %q is not an IAM role ARN", a)
 	}
 	return parts[1], parts[4], nil
+}
+
+// versionString is the version set at build time, or the module version when
+// installed with go install.
+func versionString() string {
+	if version != "dev" {
+		return version
+	}
+	if bi, ok := debug.ReadBuildInfo(); ok && bi.Main.Version != "" && bi.Main.Version != "(devel)" {
+		return bi.Main.Version
+	}
+	return version
 }
