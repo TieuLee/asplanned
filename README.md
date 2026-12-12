@@ -12,7 +12,7 @@ Most Terraform pipelines apply with `AdministratorAccess` or something close to 
 
 That makes the apply role the most powerful identity in the account, and every provider runs with it. Providers are programs downloaded from a registry. If one is malicious or compromised, it can do anything the role can: create an IAM user, add a trust policy for an outside account, or turn off CloudTrail. The plan you reviewed never mentioned any of that.
 
-This isn't theoretical. In September 2026 malicious look-alike providers were published to the public Terraform Registry, and in December 2026 attackers took over HashiCorp CI bot accounts.
+This isn't theoretical. In September 2026 malicious look-alike providers were published to the public Terraform Registry, and in December 2026 HashiCorp reported malicious activity in its CI systems and suspended HCP Terraform after unauthorised access.
 
 ## Threat model
 
