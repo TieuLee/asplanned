@@ -129,7 +129,10 @@ func FileToken(path string) TokenSource {
 
 // GitHubToken asks GitHub Actions for an OIDC token with audience
 // sts.amazonaws.com. The job needs `permissions: id-token: write`.
-func GitHubToken() TokenSource {
+func GitHubToken() TokenSource { return GitHubTokenFor("sts.amazonaws.com") }
+
+// GitHubTokenFor asks GitHub Actions for an OIDC token with this audience.
+func GitHubTokenFor(audience string) TokenSource {
 	return func(ctx context.Context) (string, error) {
 		reqURL, reqTok := os.Getenv("ACTIONS_ID_TOKEN_REQUEST_URL"), os.Getenv("ACTIONS_ID_TOKEN_REQUEST_TOKEN")
 		if reqURL == "" || reqTok == "" {
@@ -140,7 +143,7 @@ func GitHubToken() TokenSource {
 			return "", err
 		}
 		q := u.Query()
-		q.Set("audience", "sts.amazonaws.com")
+		q.Set("audience", audience)
 		u.RawQuery = q.Encode()
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
 		if err != nil {

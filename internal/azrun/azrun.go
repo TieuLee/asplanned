@@ -1,0 +1,432 @@
+// Package azrun grants an Azure apply identity the permissions a plan needs
+// for one run, waits until they work, and removes them afterwards.
+package azrun
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
+	"github.com/Azure/azure-sdk-for-go/sdk/azcore/policy"
+
+	"github.com/geek0ps/asplanned/internal/azmap"
+)
+
+const (
+	apiVersion = "2022-04-01"
+	// RolePrefix starts the name of every custom role asplanned creates.
+	RolePrefix = "asplanned-"
+)
+
+// Endpoint is Azure Resource Manager. Tests point it at a fake server.
+var Endpoint = "https://management.azure.com"
+
+// Client calls Azure Resource Manager with one identity.
+type Client struct {
+	cred azcore.TokenCredential
+	http *http.Client
+}
+
+// New returns a client that authenticates with cred.
+func New(cred azcore.TokenCredential) *Client {
+	return &Client{cred: cred, http: &http.Client{Timeout: time.Minute}}
+}
+
+func (c *Client) do(ctx context.Context, method, path string, body, out any) (int, error) {
+	tok, err := c.cred.GetToken(ctx, policy.TokenRequestOptions{Scopes: []string{"https://management.azure.com/.default"}})
+	if err != nil {
+		return 0, err
+	}
+	var r io.Reader
+	if body != nil {
+		b, err := json.Marshal(body)
+		if err != nil {
+			return 0, err
+		}
+		r = bytes.NewReader(b)
+	}
+	sep := "?"
+	if strings.Contains(path, "?") {
+		sep = "&"
+	}
+	req, err := http.NewRequestWithContext(ctx, method, Endpoint+path+sep+"api-version="+apiVersion, r)
+	if err != nil {
+		return 0, err
+	}
+	req.Header.Set("Authorization", "Bearer "+tok.Token)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return 0, err
+	}
+	defer resp.Body.Close()
+	b, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode >= 300 && resp.StatusCode != http.StatusNotFound {
+		return resp.StatusCode, fmt.Errorf("%s %s: %s: %s", method, path, resp.Status, strings.TrimSpace(string(b)))
+	}
+	if out != nil && resp.StatusCode < 300 && len(b) > 0 {
+		if err := json.Unmarshal(b, out); err != nil {
+			return resp.StatusCode, err
+		}
+	}
+	return resp.StatusCode, nil
+}
+
+// PrincipalID returns the object ID of the identity behind cred, from its
+// token, so the caller only needs the apply identity's client ID.
+func PrincipalID(ctx context.Context, cred azcore.TokenCredential) (string, error) {
+	tok, err := cred.GetToken(ctx, policy.TokenRequestOptions{Scopes: []string{"https://management.azure.com/.default"}})
+	if err != nil {
+		return "", err
+	}
+	parts := strings.Split(tok.Token, ".")
+	if len(parts) != 3 {
+		return "", errors.New("the apply identity's token isn't a JWT")
+	}
+	b, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return "", err
+	}
+	var claims struct {
+		OID string `json:"oid"`
+	}
+	if err := json.Unmarshal(b, &claims); err != nil || claims.OID == "" {
+		return "", errors.New("the apply identity's token has no object ID")
+	}
+	return claims.OID, nil
+}
+
+func newGUID() string {
+	var b [16]byte
+	rand.Read(b[:])
+	b[6] = b[6]&0x0f | 0x40
+	b[8] = b[8]&0x3f | 0x80
+	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:])
+}
+
+type roleDefinition struct {
+	ID         string `json:"id,omitempty"`
+	Name       string `json:"name,omitempty"`
+	Properties struct {
+		RoleName         string       `json:"roleName"`
+		Description      string       `json:"description"`
+		Type             string       `json:"type"`
+		Permissions      []permission `json:"permissions"`
+		AssignableScopes []string     `json:"assignableScopes"`
+	} `json:"properties"`
+}
+
+type permission struct {
+	Actions    []string `json:"actions"`
+	NotActions []string `json:"notActions"`
+}
+
+type roleAssignment struct {
+	ID         string `json:"id,omitempty"`
+	Properties struct {
+		RoleDefinitionID string `json:"roleDefinitionId"`
+		PrincipalID      string `json:"principalId"`
+		PrincipalType    string `json:"principalType,omitempty"`
+		Scope            string `json:"scope,omitempty"`
+	} `json:"properties"`
+}
+
+// Grants is what one run created: role assignments and the custom roles
+// they use.
+type Grants struct {
+	Assignments []string // role assignment IDs
+	Roles       []string // role definition IDs
+	scopes      map[string][]string
+}
+
+// Merge combines grants on the same scope and adds read access: everything
+// readable in each resource group the run touches, and the subscription
+// itself and its resource groups.
+func Merge(gs []azmap.Grant, groups []string, subscription string) map[string][]string {
+	by := map[string]map[string]bool{}
+	addAll := func(scope string, actions ...string) {
+		k := strings.ToLower(scope)
+		if by[k] == nil {
+			by[k] = map[string]bool{"__scope:" + scope: true}
+		}
+		for _, a := range actions {
+			by[k][a] = true
+		}
+	}
+	for _, g := range gs {
+		addAll(g.Scope, g.Actions...)
+	}
+	for _, g := range groups {
+		addAll(g, "*/read")
+	}
+	addAll("/subscriptions/"+subscription, "Microsoft.Resources/subscriptions/read", "Microsoft.Resources/subscriptions/resourceGroups/read", "Microsoft.Resources/subscriptions/providers/read")
+	out := map[string][]string{}
+	for _, set := range by {
+		var scope string
+		var acts []string
+		for a := range set {
+			if s, ok := strings.CutPrefix(a, "__scope:"); ok {
+				scope = s
+			} else {
+				acts = append(acts, a)
+			}
+		}
+		sort.Strings(acts)
+		out[scope] = acts
+	}
+	return out
+}
+
+// Grant creates one custom role per scope, assignable only there, and
+// assigns it to principal. Roles are named asplanned-RUNID-N and their
+// description says when they expire, so a later run can remove leftovers.
+func (c *Client) Grant(ctx context.Context, runID, principal string, scopes map[string][]string, expires time.Time) (*Grants, error) {
+	g := &Grants{scopes: scopes}
+	keys := make([]string, 0, len(scopes))
+	for k := range scopes {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for i, scope := range keys {
+		var rd roleDefinition
+		rd.Properties.RoleName = fmt.Sprintf("%s%s-%d", RolePrefix, runID, i)
+		rd.Properties.Description = "Temporary role for one asplanned run; expires " + expires.UTC().Format(time.RFC3339)
+		rd.Properties.Type = "CustomRole"
+		rd.Properties.Permissions = []permission{{Actions: scopes[scope], NotActions: []string{}}}
+		rd.Properties.AssignableScopes = []string{scope}
+		rdID := scope + "/providers/Microsoft.Authorization/roleDefinitions/" + newGUID()
+		if _, err := c.do(ctx, http.MethodPut, rdID, rd, nil); err != nil {
+			return g, err
+		}
+		g.Roles = append(g.Roles, rdID)
+		var ra roleAssignment
+		ra.Properties.RoleDefinitionID = "/subscriptions/" + subscriptionOf(scope) + "/providers/Microsoft.Authorization/roleDefinitions/" + rdID[strings.LastIndex(rdID, "/")+1:]
+		ra.Properties.PrincipalID = principal
+		ra.Properties.PrincipalType = "ServicePrincipal"
+		raID := scope + "/providers/Microsoft.Authorization/roleAssignments/" + newGUID()
+		// A new role definition can take a few seconds to be usable.
+		deadline := time.Now().Add(2 * time.Minute)
+		for {
+			_, err := c.do(ctx, http.MethodPut, raID, ra, nil)
+			if err == nil {
+				break
+			}
+			if !strings.Contains(err.Error(), "RoleDefinitionDoesNotExist") && !strings.Contains(err.Error(), "PrincipalNotFound") || time.Now().After(deadline) {
+				return g, err
+			}
+			if err := sleep(ctx, 3*time.Second); err != nil {
+				return g, err
+			}
+		}
+		g.Assignments = append(g.Assignments, raID)
+	}
+	return g, nil
+}
+
+func subscriptionOf(scope string) string {
+	parts := strings.Split(strings.TrimPrefix(scope, "/"), "/")
+	if len(parts) >= 2 {
+		return parts[1]
+	}
+	return ""
+}
+
+func sleep(ctx context.Context, d time.Duration) error {
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-time.After(d):
+		return nil
+	}
+}
+
+// Revoke deletes the run's role assignments, then its roles. Resources
+// deleted during the run take their assignments with them, so not found is
+// fine.
+func (c *Client) Revoke(ctx context.Context, g *Grants) error {
+	var errs []error
+	for _, id := range g.Assignments {
+		if _, err := c.do(ctx, http.MethodDelete, id, nil, nil); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	for _, id := range g.Roles {
+		// A role can't be deleted until its assignments are gone everywhere.
+		deadline := time.Now().Add(2 * time.Minute)
+		for {
+			_, err := c.do(ctx, http.MethodDelete, id, nil, nil)
+			if err == nil {
+				break
+			}
+			if !strings.Contains(err.Error(), "RoleDefinitionHasAssignments") || time.Now().After(deadline) {
+				errs = append(errs, err)
+				break
+			}
+			if err := sleep(ctx, 5*time.Second); err != nil {
+				errs = append(errs, err)
+				break
+			}
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// WaitEffective waits until the apply identity (apply) has every granted
+// action at every scope, as Azure reports it. Role assignments can take
+// minutes to take effect.
+func WaitEffective(ctx context.Context, apply *Client, scopes map[string][]string, timeout time.Duration) error {
+	deadline := time.Now().Add(timeout)
+	for {
+		missing, err := apply.missing(ctx, scopes)
+		if err == nil && len(missing) == 0 {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			if err != nil {
+				return err
+			}
+			return fmt.Errorf("permissions still not in effect after %s: %s", timeout, strings.Join(missing, ", "))
+		}
+		if err := sleep(ctx, 5*time.Second); err != nil {
+			return err
+		}
+	}
+}
+
+func (c *Client) missing(ctx context.Context, scopes map[string][]string) ([]string, error) {
+	var missing []string
+	for scope, want := range scopes {
+		var out struct {
+			Value []struct {
+				Actions    []string `json:"actions"`
+				NotActions []string `json:"notActions"`
+			} `json:"value"`
+		}
+		code, err := c.do(ctx, http.MethodGet, scope+"/providers/Microsoft.Authorization/permissions", nil, &out)
+		if err != nil {
+			if code == http.StatusForbidden {
+				return []string{"read permissions at " + scope}, nil
+			}
+			return nil, err
+		}
+		for _, a := range want {
+			ok := false
+			for _, p := range out.Value {
+				if matchesAny(p.Actions, a) && !matchesAny(p.NotActions, a) {
+					ok = true
+				}
+			}
+			if !ok {
+				missing = append(missing, a+" at "+scope)
+			}
+		}
+	}
+	return missing, nil
+}
+
+// matchesAny reports whether an action matches any pattern, where * matches
+// any run of characters, case-insensitively, as in Azure role definitions.
+func matchesAny(patterns []string, action string) bool {
+	for _, p := range patterns {
+		if wildcard(strings.ToLower(p), strings.ToLower(action)) {
+			return true
+		}
+	}
+	return false
+}
+
+func wildcard(p, s string) bool {
+	for {
+		i := strings.IndexByte(p, '*')
+		if i < 0 {
+			return p == s
+		}
+		if !strings.HasPrefix(s, p[:i]) {
+			return false
+		}
+		p, s = p[i+1:], s[i:]
+		if p == "" {
+			return true
+		}
+		for j := 0; j <= len(s); j++ {
+			if wildcard(p, s[j:]) {
+				return true
+			}
+		}
+		return false
+	}
+}
+
+// Standing lists role assignments the apply identity has in the
+// subscription. asplanned needs an apply identity with none: any standing
+// access would be on top of what the plan allows.
+func (c *Client) Standing(ctx context.Context, subscription, principal string) ([]string, error) {
+	var out struct {
+		Value []roleAssignment `json:"value"`
+	}
+	path := fmt.Sprintf("/subscriptions/%s/providers/Microsoft.Authorization/roleAssignments?$filter=assignedTo('%s')", subscription, principal)
+	if _, err := c.do(ctx, http.MethodGet, path, nil, &out); err != nil {
+		return nil, err
+	}
+	var ids []string
+	for _, a := range out.Value {
+		ids = append(ids, a.ID)
+	}
+	return ids, nil
+}
+
+// CleanExpired removes leftover asplanned roles (and their assignments)
+// whose expiry has passed, for example after a crash.
+func (c *Client) CleanExpired(ctx context.Context, subscription string, now time.Time) (int, error) {
+	var defs struct {
+		Value []roleDefinition `json:"value"`
+	}
+	path := fmt.Sprintf("/subscriptions/%s/providers/Microsoft.Authorization/roleDefinitions?$filter=type+eq+'CustomRole'", subscription)
+	if _, err := c.do(ctx, http.MethodGet, path, nil, &defs); err != nil {
+		return 0, err
+	}
+	n := 0
+	for _, d := range defs.Value {
+		if !strings.HasPrefix(d.Properties.RoleName, RolePrefix) {
+			continue
+		}
+		_, exp, ok := strings.Cut(d.Properties.Description, "expires ")
+		t, err := time.Parse(time.RFC3339, exp)
+		if !ok || err != nil || now.Before(t) {
+			continue
+		}
+		var as struct {
+			Value []roleAssignment `json:"value"`
+		}
+		for _, scope := range d.Properties.AssignableScopes {
+			q := fmt.Sprintf("%s/providers/Microsoft.Authorization/roleAssignments?$filter=atScope()", scope)
+			if _, err := c.do(ctx, http.MethodGet, q, nil, &as); err != nil {
+				continue
+			}
+			var mine []string
+			for _, a := range as.Value {
+				if strings.HasSuffix(strings.ToLower(a.Properties.RoleDefinitionID), strings.ToLower(d.Name)) {
+					mine = append(mine, a.ID)
+				}
+			}
+			if err := c.Revoke(ctx, &Grants{Assignments: mine}); err != nil {
+				return n, err
+			}
+			if err := c.Revoke(ctx, &Grants{Roles: []string{scope + "/providers/Microsoft.Authorization/roleDefinitions/" + d.Name}}); err != nil {
+				return n, err
+			}
+		}
+		n++
+	}
+	return n, nil
+}

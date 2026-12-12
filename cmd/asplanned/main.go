@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/geek0ps/asplanned/internal/awsmap"
+	"github.com/geek0ps/asplanned/internal/azmap"
 	"github.com/geek0ps/asplanned/internal/policy"
 	"github.com/geek0ps/asplanned/internal/runner"
 	"github.com/geek0ps/asplanned/internal/tfplan"
@@ -38,6 +39,11 @@ Usage:
   asplanned exec --role ARN --plan plan.tfplan [--region R] [--duration 1h] [--boundary ARN] [--tag KEY=VALUE] [--github-oidc | --web-identity-token-file F] [--dry-run] -- terraform apply plan.tfplan
       Assume ARN with a session policy limited to the plan, then run the command
       with only those credentials.
+
+  asplanned exec --azure-client-id ID --azure-tenant-id T --azure-subscription S --plan plan.tfplan [--github-oidc | --web-identity-token-file F] [--wait 10m] [--dry-run] -- terraform apply plan.tfplan
+      Azure (preview): grant the apply identity the plan's permissions for the
+      run with temporary roles, then run the command as that identity. Its
+      secret comes from ASPLANNED_AZURE_CLIENT_SECRET unless OIDC is used.
 
   asplanned types [--all]
       List resource types limited to exact ARNs (--all adds the actions-only types).
@@ -57,6 +63,7 @@ func main() {
 		err = cmdExec(os.Args[2:])
 	case "types":
 		fmt.Println(strings.Join(awsmap.Supported(), "\n"))
+		fmt.Println(strings.Join(azmap.Supported(), "\n"))
 		if len(os.Args) > 2 && os.Args[2] == "--all" {
 			fmt.Println(strings.Join(awsmap.SupportedActionsOnly(), "\n"))
 		} else {
@@ -130,6 +137,9 @@ func cmdPolicy(args []string) error {
 }
 
 func cmdExec(args []string) error {
+	if planIsAzure(args) {
+		return cmdExecAzure(args)
+	}
 	fs := flag.NewFlagSet("exec", flag.ContinueOnError)
 	role := fs.String("role", "", "ARN of the apply role")
 	planFile := fs.String("plan", "", "saved plan file (from terraform plan -out)")
@@ -161,13 +171,7 @@ func cmdExec(args []string) error {
 		return err
 	}
 
-	tf := "terraform"
-	if len(cmdArgs) > 0 {
-		// Also versioned names, such as terraform1.9.0 in Atlantis.
-		if b := strings.TrimSuffix(filepath.Base(cmdArgs[0]), ".exe"); strings.HasPrefix(b, "terraform") || strings.HasPrefix(b, "tofu") {
-			tf = cmdArgs[0]
-		}
-	}
+	tf := tfBinary(cmdArgs)
 	js, err := runner.ShowJSON(tf, *planFile, *region)
 	if err != nil {
 		return err
@@ -193,8 +197,7 @@ func cmdExec(args []string) error {
 		fmt.Fprintln(os.Stderr, "asplanned: warning: the EC2 instance metadata service is reachable. A malicious provider could use it to get the instance role's credentials. Block it for this job.")
 	}
 	ctx := context.Background()
-	sum := sha256.Sum256(append(b, []byte(time.Now().String())...))
-	runID := hex.EncodeToString(sum[:5])
+	runID := newRunID(string(b))
 	var as runner.Assumer = runner.FromRole{Role: *role, Region: *region, RunID: runID}
 	switch {
 	case *githubOIDC:
@@ -343,4 +346,28 @@ func parseTag(s string) (awsmap.Tag, error) {
 		return awsmap.Tag{}, fmt.Errorf("--tag must be KEY=VALUE, got %q", s)
 	}
 	return awsmap.Tag{Key: k, Value: v}, nil
+}
+
+// tfBinary is the Terraform or OpenTofu binary the command runs, used to read
+// the plan too. It also recognises versioned names, such as terraform1.9.0 in
+// Atlantis.
+func tfBinary(cmdArgs []string) string {
+	if len(cmdArgs) > 0 {
+		if b := strings.TrimSuffix(filepath.Base(cmdArgs[0]), ".exe"); strings.HasPrefix(b, "terraform") || strings.HasPrefix(b, "tofu") {
+			return cmdArgs[0]
+		}
+	}
+	return "terraform"
+}
+
+// newRunID names one run's temporary policies or roles.
+func newRunID(seed string) string {
+	sum := sha256.Sum256([]byte(seed + time.Now().String()))
+	return hex.EncodeToString(sum[:5])
+}
+
+// githubAzureToken is a GitHub Actions OIDC token for Microsoft Entra
+// workload identity federation.
+func githubAzureToken(ctx context.Context) (string, error) {
+	return runner.GitHubTokenFor("api://AzureADTokenExchange")(ctx)
 }

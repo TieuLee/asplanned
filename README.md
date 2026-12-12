@@ -2,7 +2,7 @@
 
 **Terraform applies exactly as planned.**
 
-asplanned limits the credentials used for `terraform apply` (or `tofu apply`) to the changes in the reviewed plan. Anything the plan didn't mention gets AccessDenied, even if a provider tries it.
+asplanned limits the credentials used for `terraform apply` (or `tofu apply`) to the changes in the reviewed plan, on AWS and (in preview) Azure. Anything the plan didn't mention gets AccessDenied, even if a provider tries it.
 
 > **Status: early development.** `asplanned policy` and `asplanned exec` work. Real applies, updates and destroys have run through `exec` with Terraform and OpenTofu, including an EKS cluster with a node group and a VPC limited by tag. Don't use it in production yet. v0.1 is planned for January 2027.
 
@@ -11,6 +11,7 @@ asplanned limits the credentials used for `terraform apply` (or `tofu apply`) to
 ```bash
 # Homebrew
 brew tap geek0ps/asplanned https://github.com/geek0ps/asplanned
+brew trust --formula geek0ps/asplanned/asplanned   # Homebrew 7 asks you to trust third-party formulas
 brew install asplanned
 
 # Go
@@ -126,6 +127,33 @@ asplanned exec --boundary arn:aws:iam::111122223333:policy/app-boundary \
 ### Large plans
 
 An inline session policy is limited to 2,048 characters, which fits about 10 resources. For larger plans, asplanned splits the policy into up to 10 temporary managed policies under the IAM path `/asplanned/`, uses them for the run, and deletes them afterwards. The identity running asplanned needs `iam:CreatePolicy` and `iam:DeletePolicy` on `arn:aws:iam::ACCOUNT:policy/asplanned/*`.
+
+## Azure (preview)
+
+Azure has no equivalent of AWS session policies: a token carries all of its identity's permissions. So for Azure, asplanned gives an apply identity exactly the plan's permissions for the run, then takes them away:
+
+1. You create an **apply identity** (an app registration) with **no role assignments**. asplanned refuses to start if it has any.
+2. asplanned signs in as you (or your CI's identity), the **granter**, and creates one temporary custom role per scope with the plan's actions, assigned to the apply identity.
+3. It asks Azure for the apply identity's effective permissions until every grant shows up. Azure says role assignments can take up to 10 minutes; in testing it took between a few seconds and about 3 minutes.
+4. Terraform runs as the apply identity only. All `ARM_*` and `AZURE_*` variables are removed and the Azure CLI points at an empty directory, so a provider can't use the granter's login.
+5. The roles and assignments are deleted afterwards. Roles left by a crash expire and are removed by the next run.
+
+How tightly each change is limited:
+
+- **Changes and deletes:** on the exact resource ID from the plan.
+- **Creates:** on the resource group, only for that resource type (a role can't be assigned on something that doesn't exist yet). Create resource groups in their own apply first; asplanned refuses a plan that creates a group and resources in it.
+- **Links** (a network security group or route table on a subnet): `join/action` only on the linked resources in the plan.
+- `Microsoft.Authorization` actions (role assignments and definitions) are never granted.
+
+Supported so far (tested with real applies, updates and destroys): resource groups, virtual networks, subnets, network security groups and rules, route tables and routes, their subnet associations, application security groups and user-assigned identities. Other types stop the run.
+
+```bash
+export ASPLANNED_AZURE_CLIENT_SECRET=...    # the apply identity's secret, or use --github-oidc
+asplanned exec --azure-client-id APP_ID --azure-tenant-id TENANT --azure-subscription SUB \
+  --plan plan.tfplan -- terraform apply plan.tfplan
+```
+
+The granter needs to create custom roles and role assignments in the subscription. Limit it with Azure's [constrained delegation](https://learn.microsoft.com/azure/role-based-access-control/delegate-role-assignments-overview) so it can only assign roles to the apply identity. In CI with `--github-oidc`, give the granter's federated credential a different audience from the apply identity's (which uses `api://AzureADTokenExchange`), so Terraform can't swap its token for the granter's. See [docs/design-other-clouds.md](docs/design-other-clouds.md) for the reasoning.
 
 ## The problem
 

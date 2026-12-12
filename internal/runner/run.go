@@ -21,10 +21,11 @@ func ShowJSON(tf, planFile, region string) ([]byte, error) {
 	return out.Bytes(), nil
 }
 
-// Run starts the command with a clean environment holding only creds.
-func Run(args []string, region string, c *Creds) error {
+// Run starts the command with a clean environment holding only creds and
+// the extra variables (for Azure, the apply identity's settings).
+func Run(args []string, region string, c *Creds, extra ...string) error {
 	cmd := exec.Command(args[0], args[1:]...)
-	cmd.Env = CleanEnv(os.Environ(), region, c)
+	cmd.Env = append(CleanEnv(os.Environ(), region, c), extra...)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
 	return cmd.Run()
 }

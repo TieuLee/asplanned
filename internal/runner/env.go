@@ -4,6 +4,7 @@ package runner
 
 import (
 	"net/http"
+	"os"
 	"strings"
 	"time"
 )
@@ -20,7 +21,20 @@ type Creds struct {
 var dropPrefixes = []string{
 	"AWS_",
 	"ACTIONS_ID_TOKEN_REQUEST_",
+	"ARM_",   // azurerm provider settings and credentials
+	"AZURE_", // Azure SDK and CLI credentials and config
+	"ASPLANNED_",
 }
+
+// emptyDir is an empty directory used as the Azure CLI config directory, so
+// a provider can't use the caller's az login.
+var emptyDir = func() string {
+	d, err := os.MkdirTemp("", "asplanned-empty-")
+	if err != nil {
+		return "/nonexistent-asplanned"
+	}
+	return d
+}()
 
 // CleanEnv returns base without any credential variables, with region set,
 // shared config and credential files disabled, and the given credentials (if
@@ -44,6 +58,9 @@ func CleanEnv(base []string, region string, c *Creds) []string {
 		"AWS_CONFIG_FILE=/dev/null",
 		"AWS_SHARED_CREDENTIALS_FILE=/dev/null",
 		"AWS_EC2_METADATA_DISABLED=true",
+		"AZURE_CONFIG_DIR="+emptyDir,
+		"ARM_USE_CLI=false",
+		"ARM_USE_MSI=false",
 	)
 	if region != "" {
 		out = append(out, "AWS_REGION="+region, "AWS_DEFAULT_REGION="+region)
