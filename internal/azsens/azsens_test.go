@@ -63,7 +63,7 @@ func defs() *fake {
 }
 
 func ra(op tfplan.Op, roleID, principal string) azmap.RoleAssignment {
-	return azmap.RoleAssignment{Address: "azurerm_role_assignment.a", Op: op, Scope: rg, RoleDefinition: roleID, Principal: principal}
+	return azmap.RoleAssignment{Address: "azurerm_role_assignment.a", Op: op, Scope: rg, RoleDefinition: roleID, Principal: principal, PrincipalType: "ServicePrincipal"}
 }
 
 func opts() Options {
@@ -83,9 +83,9 @@ func TestVetRefusesPrivilegedAndSelf(t *testing.T) {
 			t.Errorf("%s: got %v / %v / %v", name, chk, problems, err)
 		}
 	}
-	// Contributor excludes Microsoft.Authorization writes: allowed.
-	if _, problems, _ := Vet(context.Background(), defs(), azmap.Result{RoleAssignments: []azmap.RoleAssignment{ra(tfplan.OpCreate, contrib, target)}}, opts()); len(problems) != 0 {
-		t.Errorf("contributor: %v", problems)
+	// Reader can't grant or take over anything: allowed.
+	if _, problems, _ := Vet(context.Background(), defs(), azmap.Result{RoleAssignments: []azmap.RoleAssignment{ra(tfplan.OpCreate, reader, target)}}, opts()); len(problems) != 0 {
+		t.Errorf("reader: %v", problems)
 	}
 	o := opts()
 	o.AllowPrivileged = true
@@ -248,5 +248,82 @@ func TestVerifySettingsAndNewResources(t *testing.T) {
 	other := rg + "/providers/Microsoft.Storage/storageAccounts/x"
 	if f := Verify(before, with(map[string]string{"allowSharedKeyAccess": "false", "publicNetworkAccess": "Disabled"}, id, other), chk, nil, opts()); len(f) != 1 || !strings.Contains(f[0], "new resource") {
 		t.Errorf("unplanned resource: %v", f)
+	}
+}
+
+func TestPrivilegedTakeoverRoles(t *testing.T) {
+	def := func(name string, actions, notActions, dataActions []string) roleDef {
+		var rd roleDef
+		rd.Name = "ffffffff-0000-0000-0000-000000000009"
+		rd.Properties.Permissions = append(rd.Properties.Permissions, struct {
+			Actions     []string `json:"actions"`
+			NotActions  []string `json:"notActions"`
+			DataActions []string `json:"dataActions"`
+		}{actions, notActions, dataActions})
+		return rd
+	}
+	for name, rd := range map[string]roleDef{
+		"star with notActions": def("", []string{"*"}, []string{"Microsoft.Authorization/*/Write"}, nil),
+		"star write":           def("", []string{"*/write"}, nil, nil),
+		"identity assign":      def("", []string{"Microsoft.ManagedIdentity/userAssignedIdentities/assign/action"}, nil, nil),
+		"identity wildcard":    def("", []string{"Microsoft.ManagedIdentity/*"}, nil, nil),
+		"federated creds":      def("", []string{"Microsoft.ManagedIdentity/userAssignedIdentities/federatedIdentityCredentials/write"}, nil, nil),
+		"list keys wildcard":   def("", []string{"*/listKeys/action"}, nil, nil),
+		"storage wildcard":     def("", []string{"Microsoft.Storage/*"}, nil, nil),
+		"other list keys":      def("", []string{"Microsoft.EventHub/namespaces/authorizationRules/listKeys/action"}, nil, nil),
+		"vault write":          def("", []string{"Microsoft.KeyVault/vaults/*"}, nil, nil),
+		"lighthouse":           def("", []string{"Microsoft.ManagedServices/registrationAssignments/write"}, nil, nil),
+		"cosmos rbac":          def("", []string{"Microsoft.DocumentDB/databaseAccounts/*"}, nil, nil),
+		"run command":          def("", []string{"Microsoft.Compute/virtualMachines/*"}, nil, nil),
+		"data actions":         def("", []string{"Microsoft.Storage/storageAccounts/blobServices/containers/read"}, nil, []string{"Microsoft.Storage/storageAccounts/blobServices/containers/blobs/read"}),
+	} {
+		if privileged(rd) == "" {
+			t.Errorf("%s: not privileged", name)
+		}
+	}
+	for _, guid := range []string{contrib, "f1a07417-d97a-45cb-824c-7a7467783830", "e40ec5ca-96e0-45a2-b4ff-59039f2c2b59"} {
+		rd := def("", []string{"*/read"}, nil, nil)
+		rd.Name = guid
+		if privileged(rd) == "" {
+			t.Errorf("%s: not privileged", guid)
+		}
+	}
+	for name, rd := range map[string]roleDef{
+		"reader":        def("", []string{"*/read"}, nil, nil),
+		"network":       def("", []string{"Microsoft.Network/virtualNetworks/*"}, nil, nil),
+		"identity read": def("", []string{"Microsoft.ManagedIdentity/userAssignedIdentities/read"}, nil, nil),
+	} {
+		if why := privileged(rd); why != "" {
+			t.Errorf("%s: privileged (%s)", name, why)
+		}
+	}
+}
+
+func TestVetPrincipalType(t *testing.T) {
+	vet := func(typ string, o Options) []string {
+		c := ra(tfplan.OpCreate, reader, target)
+		c.PrincipalType = typ
+		_, problems, _ := Vet(context.Background(), defs(), azmap.Result{RoleAssignments: []azmap.RoleAssignment{c}}, o)
+		return problems
+	}
+	if p := vet("Group", opts()); len(p) != 1 || !strings.Contains(p[0], "group") {
+		t.Errorf("group: %v", p)
+	}
+	if p := vet("", opts()); len(p) != 1 || !strings.Contains(p[0], "principal_type") {
+		t.Errorf("unset: %v", p)
+	}
+	if p := vet("User", opts()); len(p) != 0 {
+		t.Errorf("user: %v", p)
+	}
+	o := opts()
+	o.AllowPrivileged = true
+	if p := vet("Group", o); len(p) != 0 {
+		t.Errorf("group with the flag: %v", p)
+	}
+	// A delete needs no type: it can only remove the planned pair.
+	d := ra(tfplan.OpDelete, reader, target)
+	d.PrincipalType = ""
+	if _, p, _ := Vet(context.Background(), defs(), azmap.Result{RoleAssignments: []azmap.RoleAssignment{d}}, opts()); len(p) != 0 {
+		t.Errorf("delete: %v", p)
 	}
 }

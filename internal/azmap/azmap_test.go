@@ -283,9 +283,9 @@ func TestNamesCantChangeThePath(t *testing.T) {
 
 func TestManagedIdentityUseIsExact(t *testing.T) {
 	uai := rg + "/providers/Microsoft.ManagedIdentity/userAssignedIdentities/i"
-	p := plan(t, rc("azurerm_data_factory", "azurerm_data_factory.r", []string{"create"}, nil,
+	p := features(plan(t, rc("azurerm_storage_account", "azurerm_storage_account.r", []string{"create"}, nil,
 		map[string]any{"name": "r", "resource_group_name": "app",
-			"identity": []any{map[string]any{"type": "UserAssigned", "identity_ids": []any{uai}}}}))
+			"identity": []any{map[string]any{"type": "UserAssigned", "identity_ids": []any{uai}}}})), noDataPlane)
 	r := Map(p, Target{sub})
 	if len(r.Problems) != 0 {
 		t.Fatal(r.Problems)

@@ -185,8 +185,15 @@ func (m *mapper) addExact(addr, scope string, actions ...string) bool {
 // identityUse grants assign/action on exactly a user-assigned identity a
 // planned resource refers to. Attaching an identity lets the resource act
 // as it, so asplanned never grants this on a resource group: an identity
-// created in the same plan has to be applied first.
-func (m *mapper) identityUse(addr string, r armID) {
+// created in the same plan has to be applied first. A resource that runs
+// code (the table's Sens or Code types) may not use one at all: whatever
+// the run puts in it could take the identity's tokens and act with all of
+// the identity's access, which isn't in the plan, during and after the run.
+func (m *mapper) identityUse(addr, typ string, r armID) {
+	if ty := table.Types[typ]; ty.Sens != "" || len(ty.Code) > 0 {
+		m.problem(addr, "uses the managed identity %s on a resource that runs code or carries an identity (%s); the run could act as that identity with all of its access, which the plan doesn't show, so asplanned doesn't support it: attach the identity outside asplanned", r, typ)
+		return
+	}
 	if !strings.EqualFold(r.sub, m.t.Subscription) {
 		m.problem(addr, "uses the managed identity %s in another subscription; asplanned can only grant %s in subscription %s", r, AssignIdentity, m.t.Subscription)
 		return

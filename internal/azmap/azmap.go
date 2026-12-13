@@ -484,7 +484,7 @@ func Map(p *tfplan.Plan, t Target) Result {
 				continue // not a resource, or this resource or one it is in
 			}
 			if strings.EqualFold(r.Type(), identityType) && !strings.EqualFold(a.Type(), identityType) {
-				m.identityUse(rc.Address, r)
+				m.identityUse(rc.Address, rc.Type, r)
 				continue
 			}
 			if !strings.EqualFold(r.sub, t.Subscription) {

@@ -36,7 +36,7 @@ func cmdExecAzure(args []string) error {
 	githubOIDC := fs.Bool("github-oidc", false, "sign in as the apply identity with a GitHub Actions OIDC token")
 	dryRun := fs.Bool("dry-run", false, "print the role assignments and stop")
 	wait := fs.Duration("wait", 10*time.Minute, "how long to wait for role assignments to take effect")
-	allowPrivileged := fs.Bool("allow-privileged-role-assignments", false, "let the plan assign roles that can change access control (Owner, User Access Administrator, Role Based Access Control Administrator, or any role allowing a Microsoft.Authorization write)")
+	allowPrivileged := fs.Bool("allow-privileged-role-assignments", false, "let the plan assign roles that can grant or take over access (Owner, Contributor, User Access Administrator, RBAC Administrator, managed identity roles, roles with data actions or that allow Microsoft.Authorization writes, key reads, identity use, ...) or assign a role to a group")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}

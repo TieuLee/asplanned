@@ -245,10 +245,10 @@ func TestUnknownIdentityIsRefused(t *testing.T) {
 func TestNewIdentityUseIsRefused(t *testing.T) {
 	uai := rc("azurerm_user_assigned_identity", "azurerm_user_assigned_identity.i", []string{"create"}, nil,
 		map[string]any{"name": "i", "resource_group_name": "app"})
-	df := rc("azurerm_data_factory", "azurerm_data_factory.r", []string{"create"}, nil,
+	df := rc("azurerm_storage_account", "azurerm_storage_account.r", []string{"create"}, nil,
 		map[string]any{"name": "r", "resource_group_name": "app",
 			"identity": []any{map[string]any{"type": "UserAssigned", "identity_ids": []any{rg + "/providers/Microsoft.ManagedIdentity/userAssignedIdentities/i"}}}})
-	r := Map(plan(t, uai, df), Target{sub})
+	r := Map(features(plan(t, uai, df), noDataPlane), Target{sub})
 	if len(r.Problems) != 1 || !strings.Contains(r.Problems[0].Reason, "apply the identity first") {
 		t.Errorf("got %v", r.Problems)
 	}
@@ -324,5 +324,23 @@ func TestGroupCheckLeavesOutDeletedAccounts(t *testing.T) {
 	}
 	if n == 0 {
 		t.Error("no group check")
+	}
+}
+
+// Attaching an identity to something that runs code would let the run act
+// as the identity, with access the plan doesn't show.
+func TestIdentityUseOnCodeRefused(t *testing.T) {
+	uai := rg + "/providers/Microsoft.ManagedIdentity/userAssignedIdentities/i"
+	for _, typ := range []string{"azurerm_data_factory", "azurerm_container_group", "azurerm_linux_virtual_machine", "azurerm_logic_app_workflow", "azurerm_mssql_server"} {
+		vals := map[string]any{"name": "r", "resource_group_name": "app",
+			"identity": []any{map[string]any{"type": "UserAssigned", "identity_ids": []any{uai}}}}
+		r := Map(plan(t, rc(typ, typ+".r", []string{"create"}, nil, vals)), Target{sub})
+		found := false
+		for _, pr := range r.Problems {
+			found = found || strings.Contains(pr.Reason, "runs code or carries an identity")
+		}
+		if !found || strings.Contains(grants(r), "assign") {
+			t.Errorf("%s: %v / %s", typ, r.Problems, grants(r))
+		}
 	}
 }

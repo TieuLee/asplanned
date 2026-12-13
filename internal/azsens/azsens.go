@@ -48,11 +48,15 @@ type Checked struct {
 	Groups map[string][]string
 }
 
-// Built-in roles that manage access. Refused without AllowPrivileged.
+// Built-in roles that manage access or can take it over. Refused without
+// AllowPrivileged.
 var privilegedRoles = map[string]string{
 	"8e3af657-a8ff-443c-a75c-2fe8c4bcb635": "Owner",
 	"18d7d88d-d35e-4fb5-a5c3-7773c20a72d9": "User Access Administrator",
 	"f58310d9-a9f6-439a-9e8d-f62e7b41a168": "Role Based Access Control Administrator",
+	"b24988ac-6180-42dd-9ccc-ca2a7e6c4a8a": "Contributor",
+	"f1a07417-d97a-45cb-824c-7a7467783830": "Managed Identity Operator",
+	"e40ec5ca-96e0-45a2-b4ff-59039f2c2b59": "Managed Identity Contributor",
 }
 
 // authzProbes are actions that change who can do what. A role that grants
@@ -72,6 +76,20 @@ var authzProbes = []string{
 	"Microsoft.Authorization/roleEligibilityScheduleRequests/write",
 	"Microsoft.Authorization/roleManagementPolicies/write",
 	"Microsoft.Authorization/asplannedProbe/write",
+	// Paths to access outside Microsoft.Authorization: acting as a managed
+	// identity, reading account keys, writing vault access, delegating the
+	// subscription to another tenant, data-plane role assignments, running
+	// code on a VM.
+	"Microsoft.ManagedIdentity/userAssignedIdentities/assign/action",
+	"Microsoft.ManagedIdentity/userAssignedIdentities/federatedIdentityCredentials/write",
+	"Microsoft.ManagedIdentity/userAssignedIdentities/write",
+	"Microsoft.Storage/storageAccounts/listKeys/action",
+	"Microsoft.KeyVault/vaults/write",
+	"Microsoft.KeyVault/vaults/accessPolicies/write",
+	"Microsoft.ManagedServices/registrationAssignments/write",
+	"Microsoft.ManagedServices/registrationDefinitions/write",
+	"Microsoft.DocumentDB/databaseAccounts/sqlRoleAssignments/write",
+	"Microsoft.Compute/virtualMachines/runCommand/action",
 }
 
 type roleDef struct {
@@ -81,18 +99,36 @@ type roleDef struct {
 		RoleName    string `json:"roleName"`
 		Type        string `json:"type"`
 		Permissions []struct {
-			Actions    []string `json:"actions"`
-			NotActions []string `json:"notActions"`
+			Actions     []string `json:"actions"`
+			NotActions  []string `json:"notActions"`
+			DataActions []string `json:"dataActions"`
 		} `json:"permissions"`
 	} `json:"properties"`
 }
 
-// privileged says why a role definition can change access control, or "".
+// privileged says why a role definition can grant or take over access, or
+// "".
 func privileged(rd roleDef) string {
 	if n, ok := privilegedRoles[strings.ToLower(rd.Name)]; ok {
-		return n + " manages access"
+		return n + " can grant or take over access"
 	}
 	for _, p := range rd.Properties.Permissions {
+		if len(p.DataActions) > 0 {
+			return fmt.Sprintf("it allows data actions (%s)", strings.Join(p.DataActions, ", "))
+		}
+		for _, a := range p.Actions {
+			l := strings.ToLower(a)
+			switch {
+			case l == "*" || l == "*/write" || l == "*/action":
+				return fmt.Sprintf("it allows %s", a)
+			case strings.HasSuffix(l, "/listkeys/action") || (strings.Contains(l, "/list") && strings.HasSuffix(l, "keys/action")):
+				return fmt.Sprintf("it allows %s, which reads keys", a)
+			case (strings.HasPrefix(l, "microsoft.managedidentity/") || strings.HasPrefix(l, "microsoft.managedservices/")) && !strings.HasSuffix(l, "/read"):
+				return fmt.Sprintf("it allows %s", a)
+			case strings.HasPrefix(l, "microsoft.keyvault/") && (strings.HasSuffix(l, "/write") || strings.HasSuffix(l, "/*")):
+				return fmt.Sprintf("it allows %s", a)
+			}
+		}
 		for _, probe := range authzProbes {
 			if matches(p.Actions, probe) && !matches(p.NotActions, probe) {
 				return fmt.Sprintf("it allows %s", probe)
@@ -159,6 +195,23 @@ func Vet(ctx context.Context, api API, res azmap.Result, o Options) (*Checked, [
 			bad(ra.Address, "assigns a role to the apply identity itself; asplanned never lets the apply identity grant itself access")
 			continue
 		}
+		// A group passes its role to its members, and the plan doesn't show
+		// who they are: the apply identity could be one. Azure checks
+		// principal_type against the principal, so a stated User or
+		// ServicePrincipal can't be a group.
+		if ra.Op == tfplan.OpCreate {
+			switch strings.ToLower(ra.PrincipalType) {
+			case "user", "serviceprincipal":
+			case "group":
+				if !o.AllowPrivileged {
+					bad(ra.Address, "assigns a role to a group, whose members the plan doesn't show (the apply identity could be one); pass --allow-privileged-role-assignments if the plan really should")
+					continue
+				}
+			default:
+				bad(ra.Address, "set principal_type (User, ServicePrincipal or Group): Azure then checks it against the principal, which tells asplanned the principal is not a group")
+				continue
+			}
+		}
 		var rd roleDef
 		if ra.RoleDefinition == "" {
 			var list struct {
@@ -205,7 +258,7 @@ func Vet(ctx context.Context, api API, res azmap.Result, o Options) (*Checked, [
 		}
 		if ra.Op == tfplan.OpCreate {
 			if why := privileged(rd); why != "" && !o.AllowPrivileged {
-				bad(ra.Address, "assigns %q, which can change access control (%s); pass --allow-privileged-role-assignments if the plan really should", rd.Properties.RoleName, why)
+				bad(ra.Address, "assigns %q, which can grant or take over access (%s); pass --allow-privileged-role-assignments if the plan really should", rd.Properties.RoleName, why)
 				continue
 			}
 		}
