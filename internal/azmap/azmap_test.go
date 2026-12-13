@@ -377,3 +377,171 @@ func TestIDsInTagsAreNotLinks(t *testing.T) {
 		t.Errorf("got %s", g)
 	}
 }
+
+// Review CRITICAL-1: a new code-running resource is granted on the group, so
+// the granter must first confirm there are no others of its type there.
+func TestCodeRunningCreateNeedsCheck(t *testing.T) {
+	p := plan(t, rc("azurerm_logic_app_workflow", "azurerm_logic_app_workflow.w", []string{"create"}, nil,
+		map[string]any{"name": "w", "resource_group_name": "app"}))
+	r := Map(p, Target{sub})
+	if len(r.Problems) > 0 {
+		t.Fatal(r.Problems)
+	}
+	if len(r.Checks) != 1 || r.Checks[0].Scope != rg || !strings.EqualFold(r.Checks[0].Type, "Microsoft.Logic/workflows") ||
+		len(r.Checks[0].Steps) != 1 || !strings.EqualFold(r.Checks[0].Steps[0].Suffix, "/providers/Microsoft.Logic/workflows") ||
+		r.Checks[0].Steps[0].APIVersion == "" {
+		t.Errorf("checks %+v", r.Checks)
+	}
+}
+
+// Review MEDIUM-4: a new rule in an existing security group is granted on the
+// group, so its other rules must not exist (or be in the plan).
+func TestRuleCreateNeedsCheck(t *testing.T) {
+	nsg := rg + "/providers/Microsoft.Network/networkSecurityGroups/n"
+	other := nsg + "/securityRules/other"
+	p := plan(t,
+		rc("azurerm_network_security_rule", "azurerm_network_security_rule.r", []string{"create"}, nil,
+			map[string]any{"name": "r", "resource_group_name": "app", "network_security_group_name": "n"}),
+		rc("azurerm_network_security_rule", "azurerm_network_security_rule.o", []string{"update"},
+			map[string]any{"id": other}, map[string]any{"id": other}))
+	r := Map(p, Target{sub})
+	if len(r.Problems) > 0 {
+		t.Fatal(r.Problems)
+	}
+	var c *Check
+	for i := range r.Checks {
+		if r.Checks[i].Scope == nsg {
+			c = &r.Checks[i]
+		}
+	}
+	if c == nil || len(c.Steps) != 1 || c.Steps[0].Suffix != "/securityRules" {
+		t.Fatalf("checks %+v", r.Checks)
+	}
+	if !c.Allowed[strings.ToLower(other)] || !c.Allowed[strings.ToLower(nsg+"/securityRules/r")] || len(c.Allowed) != 2 {
+		t.Errorf("allowed %v", c.Allowed)
+	}
+}
+
+// A child whose parent is new is granted on the group: every such child in
+// the group is listed, through each parent.
+func TestNestedCheckListsThroughParents(t *testing.T) {
+	p := plan(t,
+		rc("azurerm_virtual_network", "azurerm_virtual_network.v", []string{"create"}, nil, map[string]any{"name": "v", "resource_group_name": "app"}),
+		rc("azurerm_subnet", "azurerm_subnet.s", []string{"create"}, nil,
+			map[string]any{"name": "s", "resource_group_name": "app", "virtual_network_name": "v"}))
+	r := Map(p, Target{sub})
+	for _, c := range r.Checks {
+		if strings.EqualFold(c.Type, "Microsoft.Network/virtualNetworks/subnets") {
+			if c.Scope != rg || len(c.Steps) != 2 || c.Steps[0].Suffix != "/providers/Microsoft.Network/virtualNetworks" || c.Steps[1].Suffix != "/subnets" {
+				t.Errorf("check %+v", c)
+			}
+			return
+		}
+	}
+	t.Errorf("no subnet check in %+v", r.Checks)
+}
+
+// Review MEDIUM-5: deleting a resource group needs it to hold only what the
+// plan deletes.
+func TestGroupDeleteNeedsCheck(t *testing.T) {
+	p := plan(t, rc("azurerm_resource_group", "azurerm_resource_group.g", []string{"delete"}, map[string]any{"id": rg}, nil))
+	r := Map(p, Target{sub})
+	if len(r.Checks) != 1 || r.Checks[0].Type != "resources" || r.Checks[0].Steps[0].Suffix != "/resources" || !r.Checks[0].Allowed[strings.ToLower(rg)] {
+		t.Errorf("checks %+v", r.Checks)
+	}
+}
+
+// Review MEDIUM-6: code the plan hides (custom_data, extensions) fails closed.
+func TestHiddenCodeFailsClosed(t *testing.T) {
+	ss := rg + "/providers/Microsoft.Compute/virtualMachineScaleSets/s"
+	cases := []tfplan.ResourceChange{
+		rc("azurerm_linux_virtual_machine_scale_set", "azurerm_linux_virtual_machine_scale_set.s", []string{"create"}, nil,
+			map[string]any{"name": "s", "resource_group_name": "app", "custom_data": "IyEvYmluL3No"}),
+		rc("azurerm_linux_virtual_machine_scale_set", "azurerm_linux_virtual_machine_scale_set.s", []string{"update"},
+			map[string]any{"id": ss, "extension": []any{}},
+			map[string]any{"id": ss, "extension": []any{map[string]any{"name": "x", "protected_settings": "secret"}}}),
+	}
+	for _, c := range cases {
+		if r := Map(plan(t, c), Target{sub}); len(r.Problems) != 1 || len(r.Grants) != 0 {
+			t.Errorf("%v: want a problem, got %v / %v", c.Change.Actions, r.Problems, r.Grants)
+		}
+	}
+	// A tag change on the same scale set is fine.
+	ok := rc("azurerm_linux_virtual_machine_scale_set", "azurerm_linux_virtual_machine_scale_set.s", []string{"update"},
+		map[string]any{"id": ss, "custom_data": "x", "tags": map[string]any{}}, map[string]any{"id": ss, "custom_data": "x", "tags": map[string]any{"a": "b"}})
+	if r := Map(plan(t, ok), Target{sub}); len(r.Problems) != 0 {
+		t.Errorf("tag change: %v", r.Problems)
+	}
+}
+
+// Review HIGH-2: only associations checked by hand write another resource.
+func TestOnlyReviewedAssociations(t *testing.T) {
+	want := map[string]bool{
+		"azurerm_subnet_network_security_group_association": true,
+		"azurerm_subnet_route_table_association":            true,
+		"azurerm_subnet_nat_gateway_association":            true,
+	}
+	for n, ty := range table.Types {
+		if ty.No == "" && ty.Writes != want[n] {
+			t.Errorf("%s: writes=%v", n, ty.Writes)
+		}
+	}
+	inv := table.Types["azurerm_storage_blob_inventory_policy"]
+	if inv.No != "" || inv.ARM != "Microsoft.Storage/storageAccounts/inventoryPolicies" || inv.Writes {
+		t.Errorf("inventory policy: %+v", inv)
+	}
+	for _, n := range []string{"azurerm_storage_account_network_rules", "azurerm_storage_account_customer_managed_key", "azurerm_api_management_gateway_api"} {
+		if table.Types[n].No == "" {
+			t.Errorf("%s is supported", n)
+		}
+	}
+}
+
+// Review LOW-8: every supported template, filled in with made-up values,
+// names a resource of its own ARM type.
+func TestEveryTemplateBuildsItsType(t *testing.T) {
+	for n, ty := range table.Types {
+		if ty.No != "" || ty.ARM == groupType {
+			continue
+		}
+		id := ty.ID
+		if strings.HasPrefix(id, "{") {
+			attr := id[1:strings.IndexByte(id, '}')]
+			rest := id[len(attr)+2:]
+			// The parent: the ARM type without the segments the template adds.
+			keys := strings.Split(ty.ARM, "/")
+			n := strings.Count(rest, "/") / 2
+			if ty.Writes {
+				n = 0
+			}
+			parent := "/subscriptions/" + sub + "/resourceGroups/app/providers/" + keys[0]
+			for _, k := range keys[1 : len(keys)-n] {
+				parent += "/" + k + "/p"
+			}
+			id = parent + rest
+		}
+		id = strings.ReplaceAll(id, "{subscription}", sub)
+		for strings.Contains(id, "{") {
+			i := strings.IndexByte(id, '{')
+			j := strings.IndexByte(id, '}')
+			id = id[:i] + "x" + id[j+1:]
+		}
+		a, ok := parseID(id)
+		if !ok || !strings.EqualFold(a.Type(), ty.ARM) {
+			t.Errorf("%s: %s builds %s (type %s), want %s", n, ty.ID, id, a.Type(), ty.ARM)
+		}
+	}
+}
+
+// Every type a check may list has an API version.
+func TestSensitiveTypesCanBeListed(t *testing.T) {
+	for n, ty := range table.Types {
+		if ty.No != "" || ty.Sens == "" {
+			continue
+		}
+		a, _ := parseID("/subscriptions/" + sub + "/resourceGroups/app")
+		if _, err := listSteps(a, ty.ARM); err != nil {
+			t.Errorf("%s: %v", n, err)
+		}
+	}
+}
