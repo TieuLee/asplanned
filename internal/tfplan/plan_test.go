@@ -66,3 +66,20 @@ func TestStripIndexes(t *testing.T) {
 		t.Errorf("got %q", got)
 	}
 }
+
+func TestResolveRefusesConditionalBetweenResources(t *testing.T) {
+	p, err := Parse(strings.NewReader(`{"format_version":"1.2",
+ "resource_changes":[
+  {"address":"aws_s3_bucket.a","mode":"managed","type":"aws_s3_bucket","name":"a","change":{"actions":["create"],"after":{"bucket":"bucket-a"}}},
+  {"address":"aws_s3_bucket.b","mode":"managed","type":"aws_s3_bucket","name":"b","change":{"actions":["create"],"after":{"bucket":"bucket-b"}}},
+  {"address":"aws_s3_bucket_policy.p","mode":"managed","type":"aws_s3_bucket_policy","name":"p","change":{"actions":["create"],"after":{},"after_unknown":{"bucket":true}}}
+ ],
+ "configuration":{"root_module":{"resources":[
+  {"address":"aws_s3_bucket_policy.p","expressions":{"bucket":{"references":["var.use_a","aws_s3_bucket.a.id","aws_s3_bucket.a","aws_s3_bucket.b.id","aws_s3_bucket.b"]}}}]}}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v, ok := p.Resolve(p.ResourceChanges[2], OpCreate, "bucket", ids); ok {
+		t.Errorf("cond ? a : b must not resolve to one of them, got %q", v)
+	}
+}
