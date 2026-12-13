@@ -127,6 +127,20 @@ func Verify(before, after *Snapshot, chk *Checked, ours []string, o Options) []s
 		return false
 	}
 
+	// The run can only write role assignments where it holds the
+	// conditioned grant: at a planned scope or below it. Changes above
+	// (another run's grant on the subscription, say) are someone else's;
+	// the apply identity's own assignments are checked separately.
+	covered := func(a azrun.Assignment) bool {
+		s := strings.ToLower(a.Scope)
+		for _, ra := range chk.RoleAssignments {
+			p := strings.ToLower(strings.TrimSuffix(ra.Scope, "/"))
+			if s == p || strings.HasPrefix(s, p+"/") {
+				return true
+			}
+		}
+		return false
+	}
 	var ids []string
 	for id := range after.Assignments {
 		ids = append(ids, id)
@@ -134,7 +148,7 @@ func Verify(before, after *Snapshot, chk *Checked, ours []string, o Options) []s
 	sort.Strings(ids)
 	for _, id := range ids {
 		a := after.Assignments[id]
-		if skip[id] {
+		if skip[id] || !covered(a) {
 			continue
 		}
 		if b, ok := before.Assignments[id]; ok {
@@ -168,7 +182,7 @@ func Verify(before, after *Snapshot, chk *Checked, ours []string, o Options) []s
 	}
 	sort.Strings(ids)
 	for _, id := range ids {
-		if _, ok := after.Assignments[id]; ok || skip[id] || gone(id) {
+		if _, ok := after.Assignments[id]; ok || skip[id] || gone(id) || !covered(before.Assignments[id]) {
 			continue
 		}
 		planned := false

@@ -15,7 +15,10 @@
 #            self       assigns a role to the apply identity (refused)
 #            newid      uses an identity created in the same plan (refused)
 #            vault2     creates a second vault in the group (refused)
-#            other      assigns Reader to another principal (Azure refuses)
+#            other      assigns the planned role to another principal, and
+#            wrongrole  another role to the planned principal, both on the
+#                       account where phase 2 has a conditioned grant (Azure
+#                       refuses)
 #            identity_b uses identity b instead of a (Azure refuses)
 #            policy     adds an access policy for another principal (Azure
 #                       allows accessPolicies/write: the after-run check
@@ -43,6 +46,10 @@ variable "target" { description = "object ID the plan grants access to" }
 variable "other" { description = "object ID the plan doesn't contain" }
 variable "apply" { description = "object ID of the apply identity" }
 variable "tenant" {}
+variable "kv" {
+  description = "include the Key Vault resources (needs Microsoft.KeyVault registered)"
+  default     = true
+}
 
 locals {
   loc = "uksouth"
@@ -69,6 +76,7 @@ resource "azurerm_user_assigned_identity" "new" {
 }
 
 resource "azurerm_key_vault" "v" {
+  count                      = var.kv ? 1 : 0
   name                       = "asplazsens-${var.suffix}"
   resource_group_name        = var.rg
   location                   = local.loc
@@ -88,14 +96,15 @@ resource "azurerm_key_vault" "v2" {
   soft_delete_retention_days = 7
 }
 resource "azurerm_key_vault_access_policy" "target" {
-  key_vault_id       = azurerm_key_vault.v.id
+  count              = var.kv ? 1 : 0
+  key_vault_id       = azurerm_key_vault.v[0].id
   tenant_id          = var.tenant
   object_id          = var.target
   secret_permissions = local.p2 ? ["Get", "List"] : ["Get"]
 }
 resource "azurerm_key_vault_access_policy" "other" {
   count              = var.bad == "policy" ? 1 : 0
-  key_vault_id       = azurerm_key_vault.v.id
+  key_vault_id       = azurerm_key_vault.v[0].id
   tenant_id          = var.tenant
   object_id          = var.other
   secret_permissions = ["Get", "List"]
@@ -134,14 +143,15 @@ resource "azurerm_role_assignment" "blob" {
 }
 locals {
   bad_roles = {
-    owner = { role = "Owner", who = var.target }
-    self  = { role = "Reader", who = var.apply }
-    other = { role = "Reader", who = var.other }
+    owner     = { role = "Owner", who = var.target, scope = data.azurerm_resource_group.g.id }
+    self      = { role = "Reader", who = var.apply, scope = data.azurerm_resource_group.g.id }
+    other     = { role = "Storage Blob Data Reader", who = var.other, scope = azurerm_storage_account.s.id }
+    wrongrole = { role = "Storage Blob Data Contributor", who = var.target, scope = azurerm_storage_account.s.id }
   }
 }
 resource "azurerm_role_assignment" "bad" {
   for_each             = { for k, v in local.bad_roles : k => v if k == var.bad }
-  scope                = data.azurerm_resource_group.g.id
+  scope                = each.value.scope
   role_definition_name = each.value.role
   principal_id         = each.value.who
   principal_type       = "ServicePrincipal"

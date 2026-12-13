@@ -470,6 +470,12 @@ func Map(p *tfplan.Plan, t Target) Result {
 		add: add, problem: problem, setTier: setTier, scopeFor: scopeFor, check: check}
 	// refs grants what a resource's links to other resources need.
 	m.refs = func(rc tfplan.ResourceChange, a armID) {
+		if k := unknownIdentity(rc.Change.AfterUnknown, ""); k != "" && !strings.EqualFold(a.Type(), identityType) {
+			// Not known until apply: most likely an identity created in
+			// this plan, which can't be granted (a dynamic block hides the
+			// reference from the configuration, so refs can't see it).
+			problem(rc.Address, "%s refers to a managed identity that is not known until apply; asplanned grants %s only on an identity that already exists, so apply the identity first", k, AssignIdentity)
+		}
 		for _, ref := range refs(p, rc, byAddr) {
 			r, ok := parseID(ref)
 			if !ok || strings.EqualFold(r.String(), a.String()) || strings.HasPrefix(strings.ToLower(a.String()), strings.ToLower(r.String())+"/") {

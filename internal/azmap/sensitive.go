@@ -827,3 +827,33 @@ func init() {
 		}
 	}
 }
+
+// unknownIdentity names an identity reference (identity_ids, or an
+// attribute ending in identity_id or identity_ids) that is not known until
+// apply.
+func unknownIdentity(v any, key string) string {
+	switch x := v.(type) {
+	case bool:
+		if x && (key == "identity_ids" || strings.HasSuffix(key, "identity_id") || strings.HasSuffix(key, "identity_ids")) {
+			return key
+		}
+	case []any:
+		for _, e := range x {
+			if k := unknownIdentity(e, key); k != "" {
+				return k
+			}
+		}
+	case map[string]any:
+		keys := make([]string, 0, len(x))
+		for k := range x {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			if r := unknownIdentity(x[k], k); r != "" {
+				return r
+			}
+		}
+	}
+	return ""
+}

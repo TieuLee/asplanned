@@ -221,6 +221,13 @@ func TestVerifyRoleAssignments(t *testing.T) {
 	if f := Verify(before, snap(existing, ours, self), chk, []string{ours.ID}, opts()); len(f) != 2 {
 		t.Errorf("self: %v", f)
 	}
+	// Above the planned scope: not something this run could write.
+	above := assignment("66666666-0000-0000-0000-000000000000", reader, "77777777-0000-0000-0000-000000000000")
+	above.Scope = "/subscriptions/" + sub
+	above.ID = above.Scope + "/providers/Microsoft.Authorization/roleAssignments/66666666-0000-0000-0000-000000000000"
+	if f := Verify(before, snap(existing, ours, above), chk, []string{ours.ID}, opts()); len(f) != 0 {
+		t.Errorf("above the scope: %v", f)
+	}
 	// A planned delete.
 	del := &Checked{RoleAssignments: []azmap.RoleAssignment{{Op: tfplan.OpDelete, ID: existing.ID, Scope: rg, RoleDefinition: contrib, Principal: existing.PrincipalID}}}
 	if f := Verify(before, snap(ours), del, []string{ours.ID}, opts()); len(f) != 0 {

@@ -357,6 +357,24 @@ func TestStorageDataPlaneBlocksRefused(t *testing.T) {
 	}
 }
 
+// A dynamic identity block hides the reference from the configuration:
+// the unknown value alone must refuse it.
+func TestUnknownIdentityIsRefused(t *testing.T) {
+	c := rc("azurerm_storage_account", "azurerm_storage_account.s", []string{"update"},
+		map[string]any{"id": rg + "/providers/Microsoft.Storage/storageAccounts/s", "name": "s", "resource_group_name": "app"},
+		map[string]any{"name": "s", "resource_group_name": "app", "identity": []any{map[string]any{"type": "UserAssigned"}}})
+	c.Change.AfterUnknown = map[string]any{"identity": []any{map[string]any{"identity_ids": true}}}
+	r := Map(features(plan(t, c), noDataPlane), Target{sub})
+	if len(r.Problems) != 1 || !strings.Contains(r.Problems[0].Reason, "identity_ids") {
+		t.Errorf("got %v", r.Problems)
+	}
+	// principal_id of a new identity is not an identity reference.
+	c.Change.AfterUnknown = map[string]any{"identity": []any{map[string]any{"principal_id": true}}}
+	if r := Map(features(plan(t, c), noDataPlane), Target{sub}); len(r.Problems) != 0 {
+		t.Errorf("got %v", r.Problems)
+	}
+}
+
 func TestNewIdentityUseIsRefused(t *testing.T) {
 	uai := rc("azurerm_user_assigned_identity", "azurerm_user_assigned_identity.i", []string{"create"}, nil,
 		map[string]any{"name": "i", "resource_group_name": "app"})
