@@ -6,12 +6,15 @@ package awsmap
 // recorder. A plan that stops logging, deletes a trail or detector, stops the
 // Config recorder or deletes its delivery channel is refused unless the user
 // allows it for that resource with --allow-audit-off (AllowAuditOff), and the
-// actions that stop logging are only granted then. An update can't be limited
-// by what it changes (UpdateTrail and PutConfigurationRecorder can change any
-// setting), so the settings are compared with the plan after the apply.
+// actions that stop logging are only granted then. So is a plan that narrows
+// what GuardDuty monitors or what the Config recorder records. An update gets
+// only the actions for the settings it changes; those calls (UpdateTrail,
+// UpdateDetector, PutConfigurationRecorder) can still change any setting, so
+// the settings are compared with the plan after the apply.
 
 import (
 	"fmt"
+	"sort"
 	"strings"
 
 	"github.com/geek0ps/asplanned/internal/tfplan"
@@ -25,8 +28,7 @@ var (
 
 func init() {
 	register("aws_cloudtrail", mapper{
-		create: []string{"cloudtrail:CreateTrail", "cloudtrail:AddTags", "cloudtrail:StartLogging"},
-		update: []string{"cloudtrail:UpdateTrail", "cloudtrail:StartLogging"},
+		create: []string{"cloudtrail:CreateTrail", "cloudtrail:AddTags"},
 		delete: []string{"cloudtrail:DeleteTrail"},
 		arns: func(c ctx) ([]string, error) {
 			name, err := c.need("name")
@@ -48,6 +50,9 @@ func init() {
 				if _, err := c.need("s3_bucket_name"); err != nil {
 					return nil, err
 				}
+			}
+			if c.op == tfplan.OpUpdate {
+				return nil, nil // see extra
 			}
 			return []string{fmt.Sprintf("arn:%s:cloudtrail:%s:%s:trail/%s", c.t.Partition, c.t.Region, c.t.Account, name)}, nil
 		},
@@ -73,12 +78,22 @@ func init() {
 				return nil, err
 			}
 			gs = append(gs, tg...)
-			if c.op == tfplan.OpUpdate && beforeBool(c.rc, "enable_logging", true) {
-				if on, _ := boolAttr(c.rc, c.op, "enable_logging", true); !on {
-					name, _ := c.need("name")
-					// checkTrailAudit has required --allow-audit-off.
-					gs = append(gs, Grant{Actions: []string{"cloudtrail:StopLogging"}, Resources: []string{fmt.Sprintf("arn:%s:cloudtrail:%s:%s:trail/%s", c.t.Partition, c.t.Region, c.t.Account, name)}})
-				}
+			on, _ := boolAttr(c.rc, c.op, "enable_logging", true)
+			wasOn := c.op == tfplan.OpUpdate && beforeBool(c.rc, "enable_logging", true)
+			var acts []string
+			if c.op == tfplan.OpUpdate && c.changed(trailSettings...) {
+				acts = append(acts, "cloudtrail:UpdateTrail")
+			}
+			switch {
+			case c.op == tfplan.OpDelete:
+			case on && !wasOn:
+				acts = append(acts, "cloudtrail:StartLogging")
+			case !on && wasOn:
+				// checkTrailAudit has required --allow-audit-off.
+				acts = append(acts, "cloudtrail:StopLogging")
+			}
+			if len(acts) > 0 {
+				gs = append(gs, Grant{Actions: acts, Resources: trail})
 			}
 			more, err := passRoleIfSet("cloud_watch_logs_role_arn", "cloudtrail.amazonaws.com")(c)
 			return append(gs, more...), err
@@ -86,12 +101,11 @@ func init() {
 	})
 
 	register("aws_guardduty_detector", mapper{
-		update: []string{"guardduty:UpdateDetector"},
 		delete: []string{"guardduty:DeleteDetector"},
 		arns: func(c ctx) ([]string, error) {
 			switch c.op {
 			case tfplan.OpCreate:
-				return nil, nil // see extra
+				return nil, c.checkDatasources()
 			case tfplan.OpDelete:
 				if err := c.requireAuditOff("deletes a GuardDuty detector"); err != nil {
 					return nil, err
@@ -102,6 +116,7 @@ func init() {
 						return nil, err
 					}
 				}
+				return nil, c.checkDatasources() // see extra
 			}
 			a, err := c.need("arn")
 			if err != nil {
@@ -116,6 +131,9 @@ func init() {
 				if err != nil {
 					return nil, err
 				}
+				if c.changed("enable", "finding_publishing_frequency", "datasources") {
+					gs = append(gs, Grant{Actions: []string{"guardduty:UpdateDetector"}, Resources: []string{a}})
+				}
 				tg, err := c.tagChangeGrants("guardduty:TagResource", "guardduty:UntagResource", []string{a})
 				return append(gs, tg...), err
 			}
@@ -128,9 +146,9 @@ func init() {
 			if !ok {
 				return nil, fmt.Errorf("the detector's tags must be known at plan time")
 			}
-			cond := map[string]map[string][]string{"ForAllValues:StringEquals": {"aws:TagKeys": sortedKeys(tags)}, "StringEquals": {}}
-			for _, k := range sortedKeys(tags) {
-				cond["StringEquals"]["aws:RequestTag/"+k] = []string{tags[k]}
+			cond, err := requestTags(tags)
+			if err != nil {
+				return nil, err
 			}
 			if len(tags) == 0 {
 				cond = map[string]map[string][]string{"Null": {"aws:TagKeys": {"true"}}}
@@ -152,18 +170,40 @@ func init() {
 
 	register("aws_config_configuration_recorder", mapper{
 		create: []string{"config:PutConfigurationRecorder"},
-		update: []string{"config:PutConfigurationRecorder"},
 		delete: []string{"config:DeleteConfigurationRecorder"},
 		arns: func(c ctx) ([]string, error) {
-			if c.op == tfplan.OpDelete {
+			switch c.op {
+			case tfplan.OpDelete:
 				if err := c.requireAuditOff("deletes the AWS Config recorder"); err != nil {
 					return nil, err
 				}
+			default:
+				for _, k := range recorderScope {
+					if unknownAttr(c.rc, k) && configured(c.p, c.rc, k) {
+						return nil, fmt.Errorf("%q is not known until apply, so asplanned can't check what the recorder records", k)
+					}
+				}
+				if c.op == tfplan.OpUpdate && c.changed(recorderScope...) {
+					if err := c.requireAuditOff("changes what the AWS Config recorder records"); err != nil {
+						return nil, err
+					}
+				}
 			}
-			return c.recorderARNs("name")
+			arns, err := c.recorderARNs("name")
+			if c.op == tfplan.OpUpdate {
+				return nil, err // see extra
+			}
+			return arns, err
 		},
 		extra: func(c ctx) ([]Grant, error) {
 			gs := []Grant{readGrant(configReads...)}
+			if c.op == tfplan.OpUpdate && c.changed(append([]string{"role_arn"}, recorderScope...)...) {
+				arns, err := c.recorderARNs("name")
+				if err != nil {
+					return nil, err
+				}
+				gs = append(gs, Grant{Actions: []string{"config:PutConfigurationRecorder"}, Resources: arns})
+			}
 			more, err := passRoleIfSet("role_arn", "config.amazonaws.com")(c)
 			return append(gs, more...), err
 		},
@@ -198,19 +238,34 @@ func init() {
 	// The delivery channel has no ARN; there is one per account and Region.
 	register("aws_config_delivery_channel", mapper{
 		create: []string{"config:PutDeliveryChannel"},
-		update: []string{"config:PutDeliveryChannel"},
 		delete: []string{"config:DeleteDeliveryChannel"},
 		arns: func(c ctx) ([]string, error) {
-			if c.op == tfplan.OpDelete {
+			switch c.op {
+			case tfplan.OpDelete:
 				if err := c.requireAuditOff("deletes the AWS Config delivery channel"); err != nil {
 					return nil, err
 				}
-			} else if _, err := c.need("s3_bucket_name"); err != nil {
-				return nil, err
+			case tfplan.OpUpdate:
+				return nil, nil // see extra
+			default:
+				if _, err := c.need("s3_bucket_name"); err != nil {
+					return nil, err
+				}
 			}
 			return []string{"*"}, nil
 		},
-		extra: func(c ctx) ([]Grant, error) { return []Grant{readGrant(configReads...)}, nil },
+		extra: func(c ctx) ([]Grant, error) {
+			gs := []Grant{readGrant(configReads...)}
+			if c.op == tfplan.OpUpdate {
+				if _, err := c.need("s3_bucket_name"); err != nil {
+					return nil, err
+				}
+				if c.changed("s3_bucket_name", "s3_key_prefix", "s3_kms_key_arn", "sns_topic_arn", "snapshot_delivery_properties") {
+					gs = append(gs, Grant{Actions: []string{"config:PutDeliveryChannel"}, Resources: []string{"*"}})
+				}
+			}
+			return gs, nil
+		},
 	})
 }
 
@@ -288,4 +343,68 @@ func managementEvents(v map[string]any) bool {
 		}
 	}
 	return false
+}
+
+// trailSettings are the trail attributes UpdateTrail sets.
+var trailSettings = []string{"s3_bucket_name", "s3_key_prefix", "sns_topic_name", "include_global_service_events",
+	"is_multi_region_trail", "enable_log_file_validation", "cloud_watch_logs_group_arn", "cloud_watch_logs_role_arn",
+	"kms_key_id", "is_organization_trail"}
+
+// recorderScope are the recorder attributes that decide what it records.
+var recorderScope = []string{"recording_group", "recording_mode"}
+
+// checkDatasources: what a detector monitors must be known, and an update
+// that turns a protection off needs --allow-audit-off.
+func (c ctx) checkDatasources() error {
+	if unknownAttr(c.rc, "datasources") && configured(c.p, c.rc, "datasources") {
+		return fmt.Errorf("%q is not known until apply, so asplanned can't check what GuardDuty monitors", "datasources")
+	}
+	if c.op != tfplan.OpUpdate {
+		return nil
+	}
+	before, after := Flatten(c.rc.Change.Before["datasources"]), Flatten(c.rc.Change.After["datasources"])
+	for _, k := range sortedKeys(before) {
+		if before[k] == "true" && after[k] != "true" {
+			return c.requireAuditOff("turns off GuardDuty " + k)
+		}
+	}
+	return nil
+}
+
+// Flatten turns nested Terraform blocks into "a.b.c" = value, leaving out
+// list indexes, for comparing them with what AWS returns.
+func Flatten(v any) map[string]string {
+	out := map[string]string{}
+	var walk func(prefix string, v any)
+	walk = func(prefix string, v any) {
+		switch x := v.(type) {
+		case []any:
+			var scalars []string
+			for _, e := range x {
+				switch e.(type) {
+				case []any, map[string]any:
+					walk(prefix, e)
+				default:
+					scalars = append(scalars, fmt.Sprint(e))
+				}
+			}
+			if len(scalars) > 0 || len(x) == 0 {
+				sort.Strings(scalars)
+				out[prefix] = strings.Join(scalars, ",")
+			}
+		case map[string]any:
+			for k, e := range x {
+				p := k
+				if prefix != "" {
+					p = prefix + "." + k
+				}
+				walk(p, e)
+			}
+		case nil:
+		default:
+			out[prefix] = fmt.Sprint(x)
+		}
+	}
+	walk("", v)
+	return out
 }

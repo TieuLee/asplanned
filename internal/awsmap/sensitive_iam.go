@@ -19,19 +19,49 @@ import (
 
 func init() {
 	register("aws_iam_openid_connect_provider", mapper{
-		create: []string{"iam:CreateOpenIDConnectProvider", "iam:TagOpenIDConnectProvider"},
-		update: []string{"iam:AddClientIDToOpenIDConnectProvider", "iam:RemoveClientIDFromOpenIDConnectProvider", "iam:UpdateOpenIDConnectProviderThumbprint"},
+		create: []string{"iam:CreateOpenIDConnectProvider"},
 		delete: []string{"iam:DeleteOpenIDConnectProvider"},
-		arns:   oidcARNs,
-		extra: func(c ctx) ([]Grant, error) {
-			if c.op != tfplan.OpUpdate {
-				return nil, nil
+		arns: func(c ctx) ([]string, error) {
+			arns, err := oidcARNs(c)
+			if c.op == tfplan.OpUpdate {
+				return nil, err // see extra
 			}
+			return arns, err
+		},
+		extra: func(c ctx) ([]Grant, error) {
 			arns, err := oidcARNs(c)
 			if err != nil {
 				return nil, err
 			}
-			return c.tagChangeGrants("iam:TagOpenIDConnectProvider", "iam:UntagOpenIDConnectProvider", arns)
+			switch c.op {
+			case tfplan.OpCreate:
+				return c.createTagGrant("iam:TagOpenIDConnectProvider", arns)
+			case tfplan.OpUpdate:
+				// Only what the plan changes: the audiences or the thumbprints.
+				var acts []string
+				if c.changed("client_id_list") {
+					before, _ := stringList(c.rc, tfplan.OpDelete, "client_id_list")
+					after, ok := stringList(c.rc, c.op, "client_id_list")
+					if !ok {
+						return nil, fmt.Errorf("%q is not known until apply, so asplanned can't scope it", "client_id_list")
+					}
+					if len(minus(after, before)) > 0 {
+						acts = append(acts, "iam:AddClientIDToOpenIDConnectProvider")
+					}
+					if len(minus(before, after)) > 0 {
+						acts = append(acts, "iam:RemoveClientIDFromOpenIDConnectProvider")
+					}
+				}
+				if c.changed("thumbprint_list") {
+					acts = append(acts, "iam:UpdateOpenIDConnectProviderThumbprint")
+				}
+				gs, err := c.tagChangeGrants("iam:TagOpenIDConnectProvider", "iam:UntagOpenIDConnectProvider", arns)
+				if len(acts) > 0 {
+					gs = append(gs, Grant{Actions: acts, Resources: arns})
+				}
+				return gs, err
+			}
+			return nil, nil
 		},
 	})
 
@@ -77,25 +107,19 @@ func init() {
 				Resources: []string{arn},
 				Condition: map[string]map[string][]string{"StringEquals": {"iam:AWSServiceName": {svc}}},
 			}}
-			tags, ok := knownTags(c.rc, c.op)
-			if !ok {
-				return nil, fmt.Errorf("the tags must be known at plan time")
+			// Tags are added after the role is created: only these tags, on
+			// this service's roles.
+			tg, err := c.createTagGrant("iam:TagRole", []string{arn})
+			if err != nil {
+				return nil, err
 			}
-			if len(tags) > 0 {
-				// Tags are added after the role is created: only these tags,
-				// on this service's roles.
-				cond := map[string]map[string][]string{"StringEquals": {}, "ForAllValues:StringEquals": {"aws:TagKeys": sortedKeys(tags)}}
-				for _, k := range sortedKeys(tags) {
-					cond["StringEquals"]["aws:RequestTag/"+k] = []string{tags[k]}
-				}
-				gs = append(gs, Grant{Actions: []string{"iam:TagRole"}, Resources: []string{arn}, Condition: cond})
-			}
+			gs = append(gs, tg...)
 			return gs, nil
 		},
 	})
 
 	register("aws_iam_user", mapper{
-		create: []string{"iam:CreateUser", "iam:TagUser"},
+		create: []string{"iam:CreateUser"},
 		delete: []string{"iam:DeleteUser"},
 		arns: func(c ctx) ([]string, error) {
 			arns, err := c.userOrGroupARNs("user")
@@ -144,6 +168,9 @@ func init() {
 				}
 			}
 			gs, err := c.tagChangeGrants("iam:TagUser", "iam:UntagUser", arns)
+			if c.op == tfplan.OpCreate {
+				gs, err = c.createTagGrant("iam:TagUser", arns)
+			}
 			if len(acts) > 0 {
 				gs = append(gs, Grant{Actions: acts, Resources: arns})
 			}
@@ -241,25 +268,45 @@ func init() {
 			return gs, err
 		},
 	})
+	// The users are added or removed one by one; only the action for the
+	// planned direction is granted.
 	register("aws_iam_group_membership", mapper{
-		create: []string{"iam:AddUserToGroup"},
-		update: []string{"iam:AddUserToGroup", "iam:RemoveUserFromGroup"},
-		delete: []string{"iam:RemoveUserFromGroup"},
-		arns: func(c ctx) ([]string, error) {
+		arns: func(c ctx) ([]string, error) { return nil, nil },
+		extra: func(c ctx) ([]Grant, error) {
 			_, arns, err := c.iamEntityARNs("group", "group")
-			if err != nil || c.op == tfplan.OpDelete {
-				return arns, err
+			if err != nil {
+				return nil, err
 			}
-			users, ok := stringList(c.rc, c.op, "users")
+			before, _ := stringList(c.rc, tfplan.OpDelete, "users")
+			after, ok := stringList(c.rc, c.op, "users")
 			if !ok {
 				return nil, fmt.Errorf("%q is not known until apply, so asplanned can't scope it", "users")
 			}
-			for _, u := range users {
+			var add, remove []string
+			switch c.op {
+			case tfplan.OpCreate:
+				add = after
+			case tfplan.OpUpdate:
+				add, remove = minus(after, before), minus(before, after)
+			case tfplan.OpDelete:
+				remove = before
+			}
+			for _, u := range add {
 				if err := c.checkMemberBoundary(u); err != nil {
 					return nil, err
 				}
 			}
-			return arns, nil
+			var acts []string
+			if len(add) > 0 {
+				acts = append(acts, "iam:AddUserToGroup")
+			}
+			if len(remove) > 0 {
+				acts = append(acts, "iam:RemoveUserFromGroup")
+			}
+			if len(acts) == 0 {
+				return nil, nil
+			}
+			return []Grant{{Actions: acts, Resources: arns}}, nil
 		},
 	})
 }
@@ -305,15 +352,15 @@ func (c ctx) userOrGroupARNs(kind string) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	path := c.optional("path", "/")
-	if strings.ContainsAny(name+path, "*?") {
-		return nil, fmt.Errorf("the %s name or path has a wildcard", kind)
+	path, err := c.optionalSafe("path", "/")
+	if err != nil {
+		return nil, err
 	}
 	arns := c.iamNameARNs(kind, name, path)
 	if c.op == tfplan.OpUpdate && c.renamed() {
 		oldName, _ := c.rc.Change.Before["name"].(string)
 		oldPath, _ := c.rc.Change.Before["path"].(string)
-		if oldName == "" || strings.ContainsAny(oldName+oldPath, "*?") {
+		if oldName == "" || policySafe("name", oldName+oldPath) != nil {
 			return nil, fmt.Errorf("can't tell the %s's current name", kind)
 		}
 		if oldPath == "" {

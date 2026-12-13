@@ -21,8 +21,9 @@ type Sensitive struct {
 	Keys          []KeyExpect
 	Aliases       []AliasExpect
 	Audit         []AuditExpect
-	// Account and Partition build the default key policy.
-	Account, Partition string
+	// Account and Partition build the default key policy; settings not
+	// known at plan time must be in Account and Region.
+	Account, Partition, Region string
 }
 
 // Empty reports whether there's nothing to check.
@@ -34,6 +35,8 @@ func (s Sensitive) Empty() bool {
 type UserExpect struct {
 	Address string // the aws_iam_user, if the plan has one
 	Name    string
+	// OldName is the user's name before the apply, when the plan renames it.
+	OldName string
 	// Created users must have exactly what the plan gives them and no
 	// credentials. For other users, what the plan adds is allowed on top of
 	// what they had before the apply.
@@ -42,12 +45,15 @@ type UserExpect struct {
 	BoundaryKnown         bool
 	InlineNames, Attached []string
 	Groups                []string
+	Tags                  map[string]string // with TagsKnown, exactly these
+	TagsKnown             bool
 }
 
 // GroupExpect is an IAM group the plan creates or changes.
 type GroupExpect struct {
 	Address               string
 	Name                  string
+	OldName               string // before a rename
 	Created               bool
 	InlineNames, Attached []string
 	Members               []string // users the plan adds
@@ -69,7 +75,10 @@ type OIDCExpect struct {
 	ARN, EKSCluster string
 	ClientIDs       []string
 	ClientIDsKnown  bool
-	Created         bool
+	// Thumbprints are compared when the configuration sets them.
+	Thumbprints      []string
+	ThumbprintsKnown bool
+	Created          bool
 }
 
 // KeyExpect is a KMS key the plan creates (found after the apply by its tags)
@@ -96,11 +105,14 @@ type AuditExpect struct {
 	Address string
 	Name    string // trail, recorder or channel name; detector ID if known
 	Want    map[string]string
+	// Unknown settings weren't known at plan time. They are checked by
+	// shape: an ARN must be in the account, and logging must be on.
+	Unknown []string
 }
 
 // ExpectSensitive works out Sensitive for a plan that Map accepted.
 func ExpectSensitive(p *tfplan.Plan, t Target) Sensitive {
-	s := Sensitive{Users: map[string]*UserExpect{}, Groups: map[string]*GroupExpect{}, Account: t.Account, Partition: t.Partition}
+	s := Sensitive{Users: map[string]*UserExpect{}, Groups: map[string]*GroupExpect{}, Account: t.Account, Partition: t.Partition, Region: t.Region}
 	user := func(name string) *UserExpect {
 		if s.Users[name] == nil {
 			s.Users[name] = &UserExpect{Name: name, InlineNames: []string{}, Attached: []string{}, Groups: []string{}}
@@ -130,6 +142,10 @@ func ExpectSensitive(p *tfplan.Plan, t Target) Sensitive {
 			case "aws_iam_user":
 				u := user(str("name"))
 				u.Address, u.Created = rc.Address, created
+				if op == tfplan.OpUpdate && c.renamed() {
+					u.OldName, _ = rc.Change.Before["name"].(string)
+				}
+				u.Tags, u.TagsKnown = knownTags(rc, op)
 				u.Boundary, u.BoundaryKnown = rc.Value(op, "permissions_boundary")
 				if !u.BoundaryKnown && rc.Change.AfterUnknown["permissions_boundary"] != true {
 					u.BoundaryKnown = true
@@ -137,6 +153,9 @@ func ExpectSensitive(p *tfplan.Plan, t Target) Sensitive {
 			case "aws_iam_group":
 				g := group(str("name"))
 				g.Address, g.Created = rc.Address, created
+				if op == tfplan.OpUpdate && c.renamed() {
+					g.OldName, _ = rc.Change.Before["name"].(string)
+				}
 			case "aws_iam_user_policy":
 				u := user(str("user"))
 				u.InlineNames = append(u.InlineNames, str("name"))
@@ -181,6 +200,9 @@ func ExpectSensitive(p *tfplan.Plan, t Target) Sensitive {
 					}
 				}
 				o.ClientIDs, o.ClientIDsKnown = stringList(rc, op, "client_id_list")
+				if configured(p, rc, "thumbprint_list") {
+					o.Thumbprints, o.ThumbprintsKnown = stringList(rc, op, "thumbprint_list")
+				}
 				s.OIDC = append(s.OIDC, o)
 			case "aws_kms_key":
 				k := KeyExpect{Address: rc.Address, Created: created}
@@ -205,31 +227,52 @@ func ExpectSensitive(p *tfplan.Plan, t Target) Sensitive {
 				}
 				s.Aliases = append(s.Aliases, a)
 			case "aws_cloudtrail":
-				want := known(rc, op, map[string]string{
+				want, unknown := known(rc, op, map[string]string{
 					"s3_key_prefix": "", "kms_key_id": "", "cloud_watch_logs_group_arn": "",
 					"cloud_watch_logs_role_arn": "", "sns_topic_name": "", "is_multi_region_trail": "false",
 					"include_global_service_events": "true", "enable_log_file_validation": "false", "enable_logging": "true",
 				})
 				want["s3_bucket_name"] = str("s3_bucket_name") // Map refuses the trail if this isn't known
-				if rc.Change.AfterUnknown["event_selector"] != true && rc.Change.AfterUnknown["advanced_event_selector"] != true {
+				if !unknownAttr(rc, "event_selector") && !unknownAttr(rc, "advanced_event_selector") {
 					want["management_events"] = fmt.Sprint(managementEvents(rc.Change.After))
+				} else {
+					unknown = append(unknown, "management_events")
 				}
-				s.Audit = append(s.Audit, AuditExpect{Kind: "trail", Address: rc.Address, Name: str("name"), Want: want})
+				s.Audit = append(s.Audit, AuditExpect{Kind: "trail", Address: rc.Address, Name: str("name"), Want: want, Unknown: unknown})
 			case "aws_guardduty_detector":
 				id, _ := rc.Value(op, "id")
-				s.Audit = append(s.Audit, AuditExpect{Kind: "detector", Address: rc.Address, Name: id, Want: known(rc, op, map[string]string{
-					"enable": "true", "finding_publishing_frequency": "",
-				})})
+				want, unknown := known(rc, op, map[string]string{"enable": "true", "finding_publishing_frequency": ""})
+				if !unknownAttr(rc, "datasources") {
+					for k, v := range Flatten(rc.Change.After["datasources"]) {
+						want["datasources."+k] = v
+					}
+				}
+				s.Audit = append(s.Audit, AuditExpect{Kind: "detector", Address: rc.Address, Name: id, Want: want, Unknown: unknown})
 			case "aws_config_configuration_recorder":
-				s.Audit = append(s.Audit, AuditExpect{Kind: "recorder", Address: rc.Address, Name: str("name"), Want: known(rc, op, map[string]string{"role_arn": ""})})
+				want, unknown := known(rc, op, map[string]string{"role_arn": ""})
+				for _, k := range recorderScope {
+					if !unknownAttr(rc, k) {
+						for f, v := range Flatten(rc.Change.After[k]) {
+							want[k+"."+f] = v
+						}
+					}
+				}
+				if unknownAttr(rc, "recording_group") || len(Flatten(rc.Change.After["recording_group"])) == 0 {
+					want["recording_group.all_supported"] = "true" // AWS's default when it isn't set
+				}
+				if unknownAttr(rc, "recording_mode") || len(Flatten(rc.Change.After["recording_mode"])) == 0 {
+					want["recording_mode.recording_frequency"] = "CONTINUOUS"
+				}
+				s.Audit = append(s.Audit, AuditExpect{Kind: "recorder", Address: rc.Address, Name: str("name"), Want: want, Unknown: unknown})
 			case "aws_config_configuration_recorder_status":
-				s.Audit = append(s.Audit, AuditExpect{Kind: "recorder", Address: rc.Address, Name: str("name"), Want: known(rc, op, map[string]string{"is_enabled": "false"})})
+				want, unknown := known(rc, op, map[string]string{"is_enabled": "false"})
+				s.Audit = append(s.Audit, AuditExpect{Kind: "recorder", Address: rc.Address, Name: str("name"), Want: want, Unknown: unknown})
 			case "aws_config_delivery_channel":
-				want := known(rc, op, map[string]string{"s3_key_prefix": "", "s3_kms_key_arn": "", "sns_topic_arn": ""})
+				want, unknown := known(rc, op, map[string]string{"s3_key_prefix": "", "s3_kms_key_arn": "", "sns_topic_arn": ""})
 				if b, err := c.need("s3_bucket_name"); err == nil {
 					want["s3_bucket_name"] = b
 				}
-				s.Audit = append(s.Audit, AuditExpect{Kind: "channel", Address: rc.Address, Name: str("name"), Want: want})
+				s.Audit = append(s.Audit, AuditExpect{Kind: "channel", Address: rc.Address, Name: str("name"), Want: want, Unknown: unknown})
 			}
 		}
 	}
@@ -243,21 +286,25 @@ func ExpectSensitive(p *tfplan.Plan, t Target) Sensitive {
 }
 
 // known returns the plan's values for keys that are known, with a default for
-// ones that aren't set at all. Unknown values are left out.
-func known(rc tfplan.ResourceChange, op tfplan.Op, defaults map[string]string) map[string]string {
+// ones that aren't set at all, and the keys that are unknown until apply.
+func known(rc tfplan.ResourceChange, op tfplan.Op, defaults map[string]string) (map[string]string, []string) {
 	out := map[string]string{}
-	for k, def := range defaults {
-		if rc.Change.AfterUnknown[k] == true {
+	var unknown []string
+	for _, k := range sortedKeys(defaults) {
+		if unknownAttr(rc, k) {
+			unknown = append(unknown, k)
 			continue
 		}
 		switch v := rc.Change.After[k].(type) {
 		case nil:
-			out[k] = def
+			out[k] = defaults[k]
 		case string:
 			out[k] = v
 		case bool:
 			out[k] = fmt.Sprint(v)
+		default:
+			unknown = append(unknown, k)
 		}
 	}
-	return out
+	return out, unknown
 }

@@ -243,42 +243,30 @@ func TestNeverGrantsCredentials(t *testing.T) {
 	}
 }
 
-func TestKMSKeyCreate(t *testing.T) {
+func TestKMSKeyCreateFailsClosed(t *testing.T) {
 	key := rc{addr: "aws_kms_key.k", actions: "create", after: map[string]any{
 		"customer_master_key_spec": "SYMMETRIC_DEFAULT", "key_usage": "ENCRYPT_DECRYPT", "is_enabled": true,
 		"enable_key_rotation": true, "multi_region": false, "bypass_policy_lockout_safety_check": false,
 		"tags_all": map[string]any{"app": "demo"},
 	}, unknown: map[string]any{"arn": true, "key_id": true}}
 	r := planOf(t, nil, key)
+	oneProblem(t, r, "creating KMS keys isn't supported")
+	for _, a := range []string{"kms:CreateKey", "kms:PutKeyPolicy", "kms:TagResource"} {
+		if g := grantsWith(r, a); len(g) != 0 {
+			t.Errorf("%s granted: %+v", a, g)
+		}
+	}
+}
+
+func TestKMSKeyUpdatePolicyKeepsLockoutCheck(t *testing.T) {
+	arn := "arn:aws:kms:eu-west-1:111122223333:key/1234"
+	before := map[string]any{"arn": arn, "policy": "{}", "is_enabled": true}
+	after := map[string]any{"arn": arn, "policy": `{"Version":"2012-10-17"}`, "is_enabled": true}
+	r := planOf(t, nil, rc{addr: "aws_kms_key.k", actions: "update", before: before, after: after})
 	noProblems(t, r)
-	g := grantsWith(r, "kms:CreateKey")
-	if len(g) != 1 || g[0].Resources[0] != "*" ||
-		!slices.Equal(g[0].Condition["StringEquals"]["aws:RequestTag/app"], []string{"demo"}) ||
-		!slices.Equal(g[0].Condition["ForAllValues:StringEquals"]["aws:TagKeys"], []string{"app"}) ||
-		!slices.Equal(g[0].Condition["BoolIfExists"]["kms:BypassPolicyLockoutSafetyCheck"], []string{"false"}) {
-		t.Errorf("CreateKey: %+v", g)
-	}
-	// KMS's lockout check needs PutKeyPolicy: only on keys with the new key's tags.
-	for _, g := range grantsWith(r, "kms:PutKeyPolicy") {
-		if g.Condition["StringEquals"]["aws:ResourceTag/app"][0] != "demo" || g.Resources[0] != "arn:aws:kms:eu-west-1:111122223333:key/*" {
-			t.Errorf("PutKeyPolicy must be limited to the new key's tags: %+v", g)
-		}
-	}
-	if len(grantsWith(r, "kms:PutKeyPolicy")) != 1 {
-		t.Error("want one PutKeyPolicy grant")
-	}
-	oneProblem(t, planOf(t, nil, rc{addr: "aws_kms_key.k", actions: "create", after: map[string]any{}}), "needs tags")
-	if g := grantsWith(r, "kms:TagResource"); len(g) != 1 || len(g[0].Condition["StringEquals"]) != 1 {
-		t.Errorf("TagResource must be limited to the planned tags: %+v", g)
-	}
-	if g := grantsWith(r, "kms:EnableKeyRotation"); len(g) != 1 || g[0].Condition["StringEquals"]["aws:ResourceTag/app"][0] != "demo" {
-		t.Errorf("EnableKeyRotation: %+v", g)
-	}
-	for k, v := range map[string]any{"is_enabled": false, "bypass_policy_lockout_safety_check": true, "custom_key_store_id": "cks-1"} {
-		bad := rc{addr: key.addr, actions: "create", after: map[string]any{k: v}}
-		if r := planOf(t, nil, bad); len(r.Problems) != 1 {
-			t.Errorf("%s=%v should be refused: %v", k, v, r.Problems)
-		}
+	g := grantsWith(r, "kms:PutKeyPolicy")
+	if len(g) != 1 || g[0].Resources[0] != arn || g[0].Condition["BoolIfExists"]["kms:BypassPolicyLockoutSafetyCheck"][0] != "false" {
+		t.Errorf("got %+v", g)
 	}
 }
 
@@ -294,25 +282,112 @@ func TestKMSKeyUpdateGrantsOnlyChanges(t *testing.T) {
 }
 
 func TestKMSAlias(t *testing.T) {
-	refs := map[string][]string{"aws_kms_alias.a.target_key_id": {"aws_kms_key.k.key_id", "aws_kms_key.k"}}
-	key := rc{addr: "aws_kms_key.k", actions: "create", after: map[string]any{"tags_all": map[string]any{"app": "demo"}}}
-	alias := rc{addr: "aws_kms_alias.a", actions: "create", after: map[string]any{"name": "alias/demo"}, unknown: map[string]any{"target_key_id": true}}
-	r := planOf(t, refs, key, alias)
+	alias := rc{addr: "aws_kms_alias.a", actions: "create", after: map[string]any{"name": "alias/demo", "target_key_id": "1234"}}
+	r := planOf(t, nil, alias)
 	noProblems(t, r)
-	g := grantsWith(r, "kms:CreateAlias")
-	if len(g) != 2 {
-		t.Fatalf("got %+v", g)
-	}
-	res := allResources(g)
-	if !slices.Contains(res, "arn:aws:kms:eu-west-1:111122223333:alias/demo") || !slices.Contains(res, "arn:aws:kms:eu-west-1:111122223333:key/*") {
+	res := allResources(grantsWith(r, "kms:CreateAlias"))
+	if !slices.Equal(res, []string{"arn:aws:kms:eu-west-1:111122223333:alias/demo", "arn:aws:kms:eu-west-1:111122223333:key/1234"}) {
 		t.Errorf("got %v", res)
 	}
-	// A key without tags is refused (and so is the alias to it).
-	key.after = map[string]any{}
-	if r := planOf(t, refs, key, alias); len(problemsFor(r, "aws_kms_alias.a")) != 1 {
-		t.Errorf("got %v", r.Problems)
-	}
+	// The key must be known, in this account and Region.
+	alias.after = map[string]any{"name": "alias/demo"}
+	alias.unknown = map[string]any{"target_key_id": true}
+	oneProblem(t, planOf(t, nil, alias), "not known until apply")
+	alias.after = map[string]any{"name": "alias/demo", "target_key_id": "arn:aws:kms:eu-west-1:444455556666:key/1234"}
+	alias.unknown = nil
+	oneProblem(t, planOf(t, nil, alias), "not a key in this account")
 	oneProblem(t, planOf(t, nil, rc{addr: "aws_kms_alias.a", actions: "create", after: map[string]any{"name": "alias/aws/s3", "target_key_id": "x"}}), "alias/aws/")
+}
+
+func TestUpdatesGrantOnlyWhatChanges(t *testing.T) {
+	oidc := "arn:aws:iam::111122223333:oidc-provider/token.example.com"
+	trail := map[string]any{"name": "main", "s3_bucket_name": "logs", "enable_logging": true, "is_multi_region_trail": true, "include_global_service_events": true, "tags_all": map[string]any{}}
+	retagged := map[string]any{"name": "main", "s3_bucket_name": "logs", "enable_logging": true, "is_multi_region_trail": true, "include_global_service_events": true, "tags_all": map[string]any{"team": "sec"}}
+	det := "arn:aws:guardduty:eu-west-1:111122223333:detector/abc"
+	for _, tc := range []struct {
+		change      rc
+		want, never []string
+	}{
+		{rc{addr: "aws_iam_openid_connect_provider.p", actions: "update",
+			before: map[string]any{"arn": oidc, "client_id_list": []any{"a"}, "thumbprint_list": []any{"x"}},
+			after:  map[string]any{"arn": oidc, "client_id_list": []any{"a", "b"}, "thumbprint_list": []any{"x"}}},
+			[]string{"iam:AddClientIDToOpenIDConnectProvider"},
+			[]string{"iam:RemoveClientIDFromOpenIDConnectProvider", "iam:UpdateOpenIDConnectProviderThumbprint"}},
+		{rc{addr: "aws_cloudtrail.t", actions: "update", before: trail, after: retagged},
+			[]string{"cloudtrail:AddTags"},
+			[]string{"cloudtrail:UpdateTrail", "cloudtrail:StartLogging", "cloudtrail:StopLogging", "cloudtrail:PutEventSelectors"}},
+		{rc{addr: "aws_guardduty_detector.d", actions: "update",
+			before: map[string]any{"arn": det, "enable": true, "tags_all": map[string]any{}},
+			after:  map[string]any{"arn": det, "enable": true, "tags_all": map[string]any{"team": "sec"}}},
+			[]string{"guardduty:TagResource"}, []string{"guardduty:UpdateDetector"}},
+		{rc{addr: "aws_iam_group_membership.m", actions: "update",
+			before: map[string]any{"group": "ops", "users": []any{"a"}},
+			after:  map[string]any{"group": "ops", "users": []any{"a", "b"}}},
+			[]string{"iam:AddUserToGroup"}, []string{"iam:RemoveUserFromGroup"}},
+		{rc{addr: "aws_config_delivery_channel.c", actions: "update",
+			before: map[string]any{"name": "default", "s3_bucket_name": "logs"},
+			after:  map[string]any{"name": "default", "s3_bucket_name": "logs"}},
+			nil, []string{"config:PutDeliveryChannel"}},
+	} {
+		r := planOf(t, nil, tc.change)
+		noProblems(t, r)
+		for _, a := range tc.want {
+			if len(grantsWith(r, a)) == 0 {
+				t.Errorf("%s: %s not granted", tc.change.addr, a)
+			}
+		}
+		for _, a := range tc.never {
+			if g := grantsWith(r, a); len(g) != 0 {
+				t.Errorf("%s: %s granted: %+v", tc.change.addr, a, g)
+			}
+		}
+	}
+}
+
+func TestNarrowingMonitoringNeedsFlag(t *testing.T) {
+	t.Cleanup(func() { auditOff = map[string]bool{} })
+	det := "arn:aws:guardduty:eu-west-1:111122223333:detector/abc"
+	ds := func(on bool) []any {
+		return []any{map[string]any{"s3_logs": []any{map[string]any{"enable": on}}}}
+	}
+	group := func(all bool) []any { return []any{map[string]any{"all_supported": all}} }
+	cases := []rc{
+		{addr: "aws_guardduty_detector.d", actions: "update",
+			before: map[string]any{"arn": det, "enable": true, "datasources": ds(true)},
+			after:  map[string]any{"arn": det, "enable": true, "datasources": ds(false)}},
+		{addr: "aws_config_configuration_recorder.r", actions: "update",
+			before: map[string]any{"name": "default", "recording_group": group(true)},
+			after:  map[string]any{"name": "default", "recording_group": group(false)}},
+	}
+	for _, c := range cases {
+		oneProblem(t, planOf(t, nil, c), "--allow-audit-off "+c.addr)
+		AllowAuditOff(c.addr)
+		noProblems(t, planOf(t, nil, c))
+	}
+	// Turning a protection on needs no flag; an unknown setting is refused.
+	on := rc{addr: "aws_guardduty_detector.e", actions: "update",
+		before: map[string]any{"arn": det, "enable": true, "datasources": ds(false)},
+		after:  map[string]any{"arn": det, "enable": true, "datasources": ds(true)}}
+	r := planOf(t, nil, on)
+	noProblems(t, r)
+	if len(grantsWith(r, "guardduty:UpdateDetector")) != 1 {
+		t.Errorf("got %v", r.Grants)
+	}
+	on.unknown = map[string]any{"datasources": true}
+	oneProblem(t, planOf(t, map[string][]string{"aws_guardduty_detector.e.datasources": {"var.x"}}, on), "not known until apply")
+}
+
+func TestCreateTagsAreExact(t *testing.T) {
+	r := planOf(t, nil, rc{addr: "aws_iam_user.u", actions: "create", after: map[string]any{"name": "ci", "tags_all": map[string]any{"team": "w3"}}})
+	noProblems(t, r)
+	g := grantsWith(r, "iam:TagUser")
+	if len(g) != 1 || g[0].Condition["StringEquals"]["aws:RequestTag/team"][0] != "w3" ||
+		!slices.Equal(g[0].Condition["ForAllValues:StringEquals"]["aws:TagKeys"], []string{"team"}) {
+		t.Errorf("got %+v", g)
+	}
+	// A tag that IAM would read as a policy variable is refused.
+	r = planOf(t, nil, rc{addr: "aws_iam_user.u", actions: "create", after: map[string]any{"name": "ci", "tags_all": map[string]any{"team": "${aws:username}"}}})
+	oneProblem(t, r, "policy variable")
 }
 
 func TestAuditOffNeedsFlag(t *testing.T) {
@@ -440,5 +515,19 @@ func TestNoEmptyGrants(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+func TestExpectRenamesAndUnknownSettings(t *testing.T) {
+	p := rawPlan(t, nil,
+		rc{addr: "aws_iam_user.u", actions: "update", before: map[string]any{"name": "bob", "path": "/"}, after: map[string]any{"name": "robert", "path": "/", "tags_all": map[string]any{"team": "w3"}}},
+		rc{addr: "aws_cloudtrail.t", actions: "create", after: map[string]any{"name": "main", "s3_bucket_name": "logs"}, unknown: map[string]any{"kms_key_id": true}},
+	)
+	s := ExpectSensitive(p, target)
+	if u := s.Users["robert"]; u == nil || u.OldName != "bob" || u.Created || !u.TagsKnown || u.Tags["team"] != "w3" {
+		t.Errorf("user: %+v", s.Users["robert"])
+	}
+	if len(s.Audit) != 1 || !slices.Equal(s.Audit[0].Unknown, []string{"kms_key_id"}) || s.Region != "eu-west-1" {
+		t.Errorf("audit: %+v", s.Audit)
 	}
 }

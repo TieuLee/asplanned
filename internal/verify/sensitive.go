@@ -13,7 +13,9 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strings"
 
+	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/cloudtrail"
 	"github.com/aws/aws-sdk-go-v2/service/configservice"
 	"github.com/aws/aws-sdk-go-v2/service/eks"
@@ -108,6 +110,52 @@ func Needs(e awsmap.Sensitive) (iam, kms, cloudtrail, guardduty, config, eks boo
 	return
 }
 
+// SensitiveReads are the reads Before and Sensitive make. Run them with a
+// session of their own (see cmd/asplanned), not the one the apply holds.
+var SensitiveReads = []string{
+	"iam:GetUser", "iam:ListAccessKeys", "iam:GetLoginProfile", "iam:ListSSHPublicKeys", "iam:ListSigningCertificates",
+	"iam:ListServiceSpecificCredentials", "iam:ListMFADevices", "iam:ListUserPolicies", "iam:ListAttachedUserPolicies",
+	"iam:ListGroupsForUser", "iam:GetUserPolicy", "iam:GetGroup", "iam:ListGroupPolicies", "iam:ListAttachedGroupPolicies",
+	"iam:GetGroupPolicy", "iam:ListOpenIDConnectProviders", "iam:GetOpenIDConnectProvider",
+	"kms:ListKeys", "kms:DescribeKey", "kms:ListResourceTags", "kms:GetKeyPolicy",
+	"cloudtrail:GetTrail", "cloudtrail:GetTrailStatus", "cloudtrail:GetEventSelectors",
+	"guardduty:ListDetectors", "guardduty:GetDetector",
+	"config:DescribeConfigurationRecorders", "config:DescribeConfigurationRecorderStatus", "config:DescribeDeliveryChannels",
+	"eks:DescribeCluster",
+}
+
+// Result is the outcome of the check, with what to run to undo each
+// unplanned change that can be undone.
+type Result struct {
+	Report
+	Restore []Restore
+}
+
+// Restore undoes one unplanned change. Document, if set, is the document to
+// put back; Command reads it from the file named {doc}.
+type Restore struct {
+	What, Command, Document string
+}
+
+func (r *Result) restore(what, document, command string, args ...string) {
+	for i, a := range args {
+		args[i] = shellQuote(a)
+	}
+	r.Restore = append(r.Restore, Restore{What: what, Document: document, Command: fmt.Sprintf(command, toAny(args)...)})
+}
+
+func shellQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+func toAny(s []string) []any {
+	out := make([]any, len(s))
+	for i, v := range s {
+		out[i] = v
+	}
+	return out
+}
+
 // Snapshot is what AWS held before the apply.
 type Snapshot struct {
 	users  map[string]*entity // nil entry: didn't exist
@@ -115,7 +163,8 @@ type Snapshot struct {
 	oidc   map[string]bool
 	keys   map[string]bool              // every key ID
 	tags   map[string]map[string]string // tags of readable customer keys
-	policy map[string]string            // key policies of the same keys
+	policy map[string]string            // key policies of the same keys, and of updated keys by ARN
+	audit  map[string]map[string]string // audit settings by address, for detectors that exist
 }
 
 // entity is the access an IAM user or group had.
@@ -126,15 +175,17 @@ type entity struct {
 
 // Before takes the snapshot the check compares with.
 func Before(ctx context.Context, c Clients, e awsmap.Sensitive) (*Snapshot, error) {
-	s := &Snapshot{users: map[string]*entity{}, groups: map[string]*entity{}}
+	s := &Snapshot{users: map[string]*entity{}, groups: map[string]*entity{}, policy: map[string]string{}, audit: map[string]map[string]string{}}
 	var err error
+	// A renamed user or group is read under its old name and compared
+	// under the new one.
 	for _, name := range sortedNames(e.Users) {
-		if s.users[name], err = userAccess(ctx, c.IAM, name); err != nil {
+		if s.users[name], err = userAccess(ctx, c.IAM, or(e.Users[name].OldName, name)); err != nil {
 			return nil, err
 		}
 	}
 	for _, name := range sortedNames(e.Groups) {
-		if s.groups[name], err = groupAccess(ctx, c.IAM, name); err != nil {
+		if s.groups[name], err = groupAccess(ctx, c.IAM, or(e.Groups[name].OldName, name)); err != nil {
 			return nil, err
 		}
 	}
@@ -151,18 +202,42 @@ func Before(ctx context.Context, c Clients, e awsmap.Sensitive) (*Snapshot, erro
 			return nil, err
 		}
 	}
+	for _, k := range e.Keys {
+		if k.ARN == "" {
+			continue
+		}
+		out, err := c.KMS.GetKeyPolicy(ctx, &kms.GetKeyPolicyInput{KeyId: aws.String(k.ARN), PolicyName: aws.String("default")})
+		if err != nil {
+			return nil, fmt.Errorf("reading the policy of %s: %w", k.ARN, err)
+		}
+		s.policy[k.ARN] = aws.ToString(out.Policy)
+	}
+	for _, a := range e.Audit {
+		if a.Kind == "detector" && a.Name != "" {
+			if s.audit[a.Address], err = detectorSettings(ctx, c.GuardDuty, a.Name); err != nil {
+				return nil, err
+			}
+		}
+	}
 	return s, nil
 }
 
+func or(a, b string) string {
+	if a != "" {
+		return a
+	}
+	return b
+}
+
 // Sensitive compares AWS after the apply with the plan and the snapshot.
-func Sensitive(ctx context.Context, c Clients, e awsmap.Sensitive, before *Snapshot) (Report, error) {
-	var r Report
+func Sensitive(ctx context.Context, c Clients, e awsmap.Sensitive, before *Snapshot) (Result, error) {
+	var r Result
 	if before == nil {
 		return r, errors.New("no snapshot from before the apply")
 	}
 	// Every step runs even if one fails, so an error in one (which a
 	// provider could cause) doesn't hide a mismatch in another.
-	steps := []func(context.Context, Clients, awsmap.Sensitive, *Snapshot, *Report) error{
+	steps := []func(context.Context, Clients, awsmap.Sensitive, *Snapshot, *Result) error{
 		checkUsers, checkGroups, checkNamedPolicies, checkOIDC, checkKeys, checkAudit,
 	}
 	var errs []error

@@ -18,7 +18,7 @@ import (
 // plan's known settings. UpdateTrail, UpdateDetector and the Config Put calls
 // can change any setting, so this is where a provider that redirected or
 // turned off logging is caught.
-func checkAudit(ctx context.Context, c Clients, e awsmap.Sensitive, _ *Snapshot, r *Report) error {
+func checkAudit(ctx context.Context, c Clients, e awsmap.Sensitive, before *Snapshot, r *Result) error {
 	for _, a := range e.Audit {
 		var got map[string]string
 		var err error
@@ -53,6 +53,23 @@ func checkAudit(ctx context.Context, c Clients, e awsmap.Sensitive, _ *Snapshot,
 			if w := a.Want[k]; !sameSetting(k, w, g, e.Account) {
 				r.mismatch("%s: %s is %q in AWS, plan says %q", a.Address, k, g, w)
 			}
+		}
+		// Settings not known at plan time are checked by shape.
+		for _, k := range a.Unknown {
+			if g, ok := got[k]; ok && !safeShape(k, g, e) {
+				r.mismatch("%s: %s wasn't known at plan time and is %q in AWS, which is outside this account and Region or turns logging off; check it now", a.Address, k, g)
+			}
+		}
+		// A protection that was on before the apply must still be on,
+		// unless the plan turns it off.
+		for _, k := range sortedNames(before.audit[a.Address]) {
+			if !strings.HasPrefix(k, "feature.") || before.audit[a.Address][k] != "ENABLED" || got[k] == "ENABLED" {
+				continue
+			}
+			if ds, ok := featureDatasource[strings.TrimPrefix(k, "feature.")]; ok && a.Want[ds] == "false" {
+				continue
+			}
+			r.mismatch("%s: GuardDuty %s was on before the apply and is %q now, which isn't in the plan", a.Address, strings.TrimPrefix(k, "feature."), got[k])
 		}
 		r.Checked++
 	}
@@ -131,10 +148,50 @@ func detectorSettings(ctx context.Context, c GuardDutyAPI, id string) (map[strin
 	if err != nil {
 		return nil, err
 	}
-	return map[string]string{
+	got := map[string]string{
 		"enable":                       fmt.Sprint(d.Status == "ENABLED"),
 		"finding_publishing_frequency": string(d.FindingPublishingFrequency),
-	}, nil
+	}
+	if ds := d.DataSources; ds != nil {
+		if ds.S3Logs != nil {
+			got["datasources.s3_logs.enable"] = fmt.Sprint(ds.S3Logs.Status == "ENABLED")
+		}
+		if ds.Kubernetes != nil && ds.Kubernetes.AuditLogs != nil {
+			got["datasources.kubernetes.audit_logs.enable"] = fmt.Sprint(ds.Kubernetes.AuditLogs.Status == "ENABLED")
+		}
+		if m := ds.MalwareProtection; m != nil && m.ScanEc2InstanceWithFindings != nil && m.ScanEc2InstanceWithFindings.EbsVolumes != nil {
+			got["datasources.malware_protection.scan_ec2_instance_with_findings.ebs_volumes.enable"] = fmt.Sprint(m.ScanEc2InstanceWithFindings.EbsVolumes.Status == "ENABLED")
+		}
+	}
+	for _, f := range d.Features {
+		got["feature."+string(f.Name)] = string(f.Status)
+	}
+	return got, nil
+}
+
+// featureDatasource is the plan setting that turns a GuardDuty feature off.
+var featureDatasource = map[string]string{
+	"S3_DATA_EVENTS":         "datasources.s3_logs.enable",
+	"EKS_AUDIT_LOGS":         "datasources.kubernetes.audit_logs.enable",
+	"EBS_MALWARE_PROTECTION": "datasources.malware_protection.scan_ec2_instance_with_findings.ebs_volumes.enable",
+}
+
+// safeShape checks a setting the plan didn't know: logging must be on, and an
+// ARN must be in the plan's account (and Region, except IAM roles).
+func safeShape(key, v string, e awsmap.Sensitive) bool {
+	switch key {
+	case "enable_logging", "include_global_service_events", "management_events", "enable", "is_enabled":
+		return v == "true"
+	case "cloud_watch_logs_role_arn", "role_arn":
+		return v == "" || strings.HasPrefix(v, fmt.Sprintf("arn:%s:iam::%s:role/", e.Partition, e.Account))
+	case "kms_key_id", "s3_kms_key_arn":
+		return v == "" || strings.HasPrefix(v, fmt.Sprintf("arn:%s:kms:%s:%s:key/", e.Partition, e.Region, e.Account))
+	case "cloud_watch_logs_group_arn":
+		return v == "" || strings.HasPrefix(v, fmt.Sprintf("arn:%s:logs:%s:%s:log-group:", e.Partition, e.Region, e.Account))
+	case "sns_topic_name", "sns_topic_arn":
+		return v == "" || strings.HasPrefix(v, fmt.Sprintf("arn:%s:sns:%s:%s:", e.Partition, e.Region, e.Account))
+	}
+	return true
 }
 
 func recorderSettings(ctx context.Context, c ConfigAPI, name string) (map[string]string, error) {
@@ -148,7 +205,26 @@ func recorderSettings(ctx context.Context, c ConfigAPI, name string) (map[string
 	if len(out.ConfigurationRecorders) == 0 {
 		return nil, nil
 	}
-	got := map[string]string{"role_arn": aws.ToString(out.ConfigurationRecorders[0].RoleARN)}
+	rec := out.ConfigurationRecorders[0]
+	got := map[string]string{"role_arn": aws.ToString(rec.RoleARN)}
+	if g := rec.RecordingGroup; g != nil {
+		got["recording_group.all_supported"] = fmt.Sprint(g.AllSupported)
+		got["recording_group.include_global_resource_types"] = fmt.Sprint(g.IncludeGlobalResourceTypes)
+		got["recording_group.resource_types"] = joinSorted(g.ResourceTypes)
+		if g.ExclusionByResourceTypes != nil {
+			got["recording_group.exclusion_by_resource_types.resource_types"] = joinSorted(g.ExclusionByResourceTypes.ResourceTypes)
+		} else {
+			got["recording_group.exclusion_by_resource_types.resource_types"] = ""
+		}
+		if g.RecordingStrategy != nil {
+			got["recording_group.recording_strategy.use_only"] = string(g.RecordingStrategy.UseOnly)
+		}
+	}
+	if m := rec.RecordingMode; m != nil {
+		got["recording_mode.recording_frequency"] = string(m.RecordingFrequency)
+	} else {
+		got["recording_mode.recording_frequency"] = "CONTINUOUS"
+	}
 	st, err := c.DescribeConfigurationRecorderStatus(ctx, &configservice.DescribeConfigurationRecorderStatusInput{ConfigurationRecorderNames: []string{name}})
 	if err != nil {
 		return nil, err
@@ -207,4 +283,13 @@ func logsManagementEvents(o *cloudtrail.GetEventSelectorsOutput) bool {
 		}
 	}
 	return false
+}
+
+func joinSorted[T ~string](v []T) string {
+	s := make([]string, len(v))
+	for i, x := range v {
+		s[i] = string(x)
+	}
+	sort.Strings(s)
+	return strings.Join(s, ",")
 }

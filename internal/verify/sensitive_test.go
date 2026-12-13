@@ -30,6 +30,7 @@ type fakeUser struct {
 	attached   []string
 	accessKeys int
 	boundary   string
+	tags       map[string]string
 }
 
 func (f *fakeIAM) GetUser(_ context.Context, in *iam.GetUserInput, _ ...func(*iam.Options)) (*iam.GetUserOutput, error) {
@@ -38,6 +39,9 @@ func (f *fakeIAM) GetUser(_ context.Context, in *iam.GetUserInput, _ ...func(*ia
 		return nil, &iamtypes.NoSuchEntityException{}
 	}
 	out := &iamtypes.User{UserName: in.UserName}
+	for k, v := range u.tags {
+		out.Tags = append(out.Tags, iamtypes.Tag{Key: aws.String(k), Value: aws.String(v)})
+	}
 	if u.boundary != "" {
 		out.PermissionsBoundary = &iamtypes.AttachedPermissionsBoundary{PermissionsBoundaryArn: aws.String(u.boundary)}
 	}
@@ -139,7 +143,7 @@ func usersExpect() awsmap.Sensitive {
 	}
 }
 
-func runCheck(t *testing.T, c Clients, e awsmap.Sensitive, before *Snapshot) Report {
+func runCheck(t *testing.T, c Clients, e awsmap.Sensitive, before *Snapshot) Result {
 	t.Helper()
 	r, err := Sensitive(context.Background(), c, e, before)
 	if err != nil {
@@ -297,6 +301,7 @@ type fakeTrail struct {
 	bucket  string
 	logging bool
 	noMgmt  bool
+	kmsKey  string
 }
 
 func (f fakeTrail) GetEventSelectors(context.Context, *cloudtrail.GetEventSelectorsInput, ...func(*cloudtrail.Options)) (*cloudtrail.GetEventSelectorsOutput, error) {
@@ -304,7 +309,7 @@ func (f fakeTrail) GetEventSelectors(context.Context, *cloudtrail.GetEventSelect
 }
 
 func (f fakeTrail) GetTrail(context.Context, *cloudtrail.GetTrailInput, ...func(*cloudtrail.Options)) (*cloudtrail.GetTrailOutput, error) {
-	return &cloudtrail.GetTrailOutput{Trail: &cttypes.Trail{S3BucketName: aws.String(f.bucket), IsMultiRegionTrail: aws.Bool(true), IncludeGlobalServiceEvents: aws.Bool(true)}}, nil
+	return &cloudtrail.GetTrailOutput{Trail: &cttypes.Trail{S3BucketName: aws.String(f.bucket), KmsKeyId: aws.String(f.kmsKey), IsMultiRegionTrail: aws.Bool(true), IncludeGlobalServiceEvents: aws.Bool(true)}}, nil
 }
 func (f fakeTrail) GetTrailStatus(context.Context, *cloudtrail.GetTrailStatusInput, ...func(*cloudtrail.Options)) (*cloudtrail.GetTrailStatusOutput, error) {
 	return &cloudtrail.GetTrailStatusOutput{IsLogging: aws.Bool(f.logging)}, nil
@@ -333,5 +338,52 @@ func TestExistingInlinePolicyRewriteIsCaught(t *testing.T) {
 	r := runCheck(t, Clients{IAM: f}, e, snap)
 	if len(r.Mismatches) != 1 || !strings.Contains(r.Mismatches[0], `"keep" changed`) {
 		t.Errorf("got %v", r.Mismatches)
+	}
+	// The restore puts the document from before the apply back.
+	if len(r.Restore) != 1 || r.Restore[0].Document != userDoc ||
+		r.Restore[0].Command != "aws iam put-user-policy --user-name 'bob' --policy-name 'keep' --policy-document file://{doc}" {
+		t.Errorf("restore: %+v", r.Restore)
+	}
+}
+
+func TestRenamedUserKeepsItsAccess(t *testing.T) {
+	// bob had an access key and a policy before the plan renames it to robert.
+	f := &fakeIAM{users: map[string]*fakeUser{"bob": {inline: map[string]string{"keep": userDoc}, accessKeys: 1}}, groups: map[string][]string{}}
+	e := awsmap.Sensitive{Users: map[string]*awsmap.UserExpect{"robert": {Address: "aws_iam_user.u", Name: "robert", OldName: "bob",
+		InlineNames: []string{}, Attached: []string{}, Groups: []string{}}}}
+	snap, err := Before(context.Background(), Clients{IAM: f}, e)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.users["robert"] = f.users["bob"]
+	delete(f.users, "bob")
+	if r := runCheck(t, Clients{IAM: f}, e, snap); len(r.Mismatches) > 0 {
+		t.Errorf("unexpected: %v", r.Mismatches)
+	}
+}
+
+func TestUserTagsCompared(t *testing.T) {
+	f := &fakeIAM{users: map[string]*fakeUser{}, groups: map[string][]string{}}
+	e := awsmap.Sensitive{Users: map[string]*awsmap.UserExpect{"ci": {Address: "aws_iam_user.ci", Name: "ci", Created: true,
+		Tags: map[string]string{"team": "w3"}, TagsKnown: true, InlineNames: []string{}, Attached: []string{}, Groups: []string{}}}}
+	snap, _ := Before(context.Background(), Clients{IAM: f}, e)
+	f.users["ci"] = &fakeUser{tags: map[string]string{"team": "platform-admins"}}
+	r := runCheck(t, Clients{IAM: f}, e, snap)
+	if len(r.Mismatches) != 1 || !strings.Contains(r.Mismatches[0], "tags") {
+		t.Errorf("got %v", r.Mismatches)
+	}
+}
+
+func TestUnknownTrailSettingsCheckedByShape(t *testing.T) {
+	e := awsmap.Sensitive{Account: "111122223333", Partition: "aws", Region: "eu-west-1", Audit: []awsmap.AuditExpect{{
+		Kind: "trail", Address: "aws_cloudtrail.t", Name: "main",
+		Want: map[string]string{"s3_bucket_name": "logs"}, Unknown: []string{"kms_key_id"}}}}
+	own := "arn:aws:kms:eu-west-1:111122223333:key/1234"
+	if r := runCheck(t, Clients{CloudTrail: fakeTrail{bucket: "logs", logging: true, kmsKey: own}}, e, &Snapshot{}); len(r.Mismatches) > 0 {
+		t.Errorf("own key: %v", r.Mismatches)
+	}
+	r := runCheck(t, Clients{CloudTrail: fakeTrail{bucket: "logs", logging: true, kmsKey: "arn:aws:kms:eu-west-1:444455556666:key/1234"}}, e, &Snapshot{})
+	if len(r.Mismatches) != 1 || !strings.Contains(r.Mismatches[0], "kms_key_id") {
+		t.Errorf("other account's key: %v", r.Mismatches)
 	}
 }

@@ -110,7 +110,7 @@ func samePolicy(a, b string) bool {
 // checkKeys finds the keys created during the apply by the snapshot, matches
 // each to a planned key by its tags, and compares key policies; it compares
 // updated keys' policies, the tags of existing keys, and aliases' targets.
-func checkKeys(ctx context.Context, c Clients, e awsmap.Sensitive, before *Snapshot, r *Report) error {
+func checkKeys(ctx context.Context, c Clients, e awsmap.Sensitive, before *Snapshot, r *Result) error {
 	if len(e.Keys)+len(e.Aliases) == 0 {
 		return nil
 	}
@@ -222,6 +222,7 @@ func checkKeys(ctx context.Context, c Clients, e awsmap.Sensitive, before *Snaps
 			p, err := c.KMS.GetKeyPolicy(ctx, &kms.GetKeyPolicyInput{KeyId: aws.String(id), PolicyName: aws.String("default")})
 			if err != nil || !samePolicy(old, aws.ToString(p.Policy)) {
 				r.mismatch("KMS key %s had its key policy changed during the apply, which isn't in the plan; check it now", id)
+				r.restore("KMS key "+id+" key policy", old, "aws kms put-key-policy --key-id %s --policy-name default --policy file://{doc}", id)
 			}
 		}
 	}
@@ -236,7 +237,9 @@ func checkKeys(ctx context.Context, c Clients, e awsmap.Sensitive, before *Snaps
 		if err != nil {
 			return fmt.Errorf("reading the policy of %s: %w", k.ARN, err)
 		}
-		r.same(k.Address+": key policy", policy(k), aws.ToString(got.Policy))
+		if !r.same(k.Address+": key policy", policy(k), aws.ToString(got.Policy)) {
+			r.restore(k.Address+" key policy (as planned)", policy(k), "aws kms put-key-policy --key-id %s --policy-name default --policy file://{doc}", k.ARN)
+		}
 		r.Checked++
 	}
 	for _, a := range e.Aliases {

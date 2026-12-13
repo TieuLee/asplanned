@@ -2,17 +2,13 @@ package awsmap
 
 // KMS keys and aliases.
 //
-// A new key's ID is random, so its ARN isn't known at plan time. CreateKey
-// has no resource; asplanned limits it with conditions instead: the key spec,
-// usage, origin and multi-Region setting in the plan, the lockout safety check
-// on, and exactly the planned tags. Its key policy can't be limited by IAM, so
-// it is compared with the plan after the apply, like a role's trust policy.
-// PutKeyPolicy is never granted on a key whose ARN isn't known.
-//
-// Tagging a key while creating it needs kms:TagResource on every key. That is
-// limited to exactly the planned tags, and the post-apply check compares the
-// tags of every existing key before and after the apply, because a copied tag
-// could give access to a key through a tag-based (ABAC) policy.
+// Updating and deleting a key is limited to its ARN, and only the actions for
+// what the plan changes are granted (PutKeyPolicy only with the lockout
+// safety check on). Creating a key fails closed: its ID is random, so the
+// only way to scope the writes KMS needs while creating it (TagResource and
+// PutKeyPolicy, for the lockout check) is by tags, and any existing key that
+// has, or is given, the same tags could then have its policy replaced during
+// the apply. An alias may only point at a key whose ID or ARN is known.
 
 import (
 	"fmt"
@@ -22,7 +18,7 @@ import (
 )
 
 // kmsReads are the reads the provider and the post-apply check make.
-var kmsReads = []string{"kms:DescribeKey", "kms:GetKeyPolicy", "kms:GetKeyRotationStatus", "kms:ListResourceTags", "kms:ListAliases", "kms:ListKeys"}
+var kmsReads = []string{"kms:DescribeKey", "kms:GetKeyPolicy", "kms:GetKeyRotationStatus", "kms:ListResourceTags", "kms:ListAliases"}
 
 func init() {
 	// KMS writes are never allowed on any key: other KMS types (key policies,
@@ -118,9 +114,7 @@ func kmsKeyGrants(c ctx) ([]Grant, error) {
 			return nil, err
 		}
 		var acts []string
-		changed := func(k string) bool {
-			return fmt.Sprint(c.rc.Change.Before[k]) != fmt.Sprint(c.rc.Change.After[k]) || c.rc.Change.AfterUnknown[k] == true
-		}
+		changed := func(k string) bool { return c.changed(k) }
 		if changed("description") {
 			acts = append(acts, "kms:UpdateKeyDescription")
 		}
@@ -153,91 +147,26 @@ func kmsKeyGrants(c ctx) ([]Grant, error) {
 	}
 
 	// Create.
-	if !enabled {
-		return nil, fmt.Errorf("creating a disabled key isn't supported: disabling it would need access to other keys")
-	}
-	spec := c.optional("customer_master_key_spec", "SYMMETRIC_DEFAULT")
-	usage := c.optional("key_usage", "ENCRYPT_DECRYPT")
-	if c.rc.Change.AfterUnknown["customer_master_key_spec"] == true || c.rc.Change.AfterUnknown["key_usage"] == true {
-		return nil, fmt.Errorf("the key spec and usage must be known at plan time")
-	}
-	multi, ok := boolAttr(c.rc, c.op, "multi_region", false)
-	if !ok && !configured(c.p, c.rc, "multi_region") {
-		multi, ok = false, true // not set: the provider creates a single-Region key
-	}
-	if !ok {
-		return nil, fmt.Errorf("%q is not known until apply, so asplanned can't scope it", "multi_region")
-	}
-	tags, ok := knownTags(c.rc, c.op)
-	if !ok || len(tags) == 0 {
-		return nil, fmt.Errorf("a new key needs tags known at plan time (tags or the provider's default_tags): its ID is random, so asplanned finds it by its tags")
-	}
-	cond := map[string]map[string][]string{
-		"StringEquals":              {"kms:KeySpec": {spec}, "kms:KeyUsage": {usage}},
-		"StringEqualsIfExists":      {"kms:KeyOrigin": {"AWS_KMS"}},
-		"BoolIfExists":              {"kms:BypassPolicyLockoutSafetyCheck": {"false"}, "kms:MultiRegion": {fmt.Sprint(multi)}},
-		"ForAllValues:StringEquals": {"aws:TagKeys": sortedKeys(tags)},
-	}
-	for _, k := range sortedKeys(tags) {
-		cond["StringEquals"]["aws:RequestTag/"+k] = []string{tags[k]}
-	}
-	keys := fmt.Sprintf("arn:%s:kms:%s:%s:key/*", c.t.Partition, c.t.Region, c.t.Account)
-	gs = append(gs, Grant{Actions: []string{"kms:CreateKey"}, Resources: []string{"*"}, Condition: cond})
-	{
-		// Tag-on-create needs TagResource on every key; only these exact tags.
-		tagCond := map[string]map[string][]string{
-			"StringEquals":              {},
-			"ForAllValues:StringEquals": {"aws:TagKeys": sortedKeys(tags)},
-		}
-		for _, k := range sortedKeys(tags) {
-			tagCond["StringEquals"]["aws:RequestTag/"+k] = []string{tags[k]}
-		}
-		gs = append(gs, Grant{Actions: []string{"kms:TagResource"}, Resources: []string{keys}, Condition: tagCond})
-	}
-	// Writes on the new key are limited to keys with its tags. KMS refuses
-	// to create a key whose policy the caller couldn't change afterwards, so
-	// PutKeyPolicy is needed even though the provider doesn't call it. The
-	// post-apply check compares the policy and tags of every key this
-	// account can read with the snapshot from before the apply.
-	byTag := map[string]map[string][]string{"StringEquals": {}}
-	for _, k := range sortedKeys(tags) {
-		byTag["StringEquals"]["aws:ResourceTag/"+k] = []string{tags[k]}
-	}
-	acts := []string{"kms:PutKeyPolicy"}
-	if rotate {
-		acts = append(acts, "kms:EnableKeyRotation")
-	}
-	gs = append(gs, Grant{Actions: acts, Resources: []string{keys}, Condition: byTag})
-	return gs, nil
+	return nil, fmt.Errorf("creating KMS keys isn't supported: KMS needs TagResource and PutKeyPolicy on the new key while creating it, and IAM can only tell the new key from existing ones by its tags, which an existing key may share or be given; create the key with a broader role, then manage it here")
 }
 
-// aliasTarget returns the key resources an alias may point at: the exact key
-// if it is known, or for a key created in the same plan any key with that
-// key's tags (the post-apply check makes sure it is the new key).
+// aliasTarget returns the key an alias may point at, which must be known.
 func (c ctx) aliasTarget() ([]string, map[string]map[string][]string, error) {
-	if id, ok := c.rc.Value(c.op, "target_key_id"); ok {
-		if strings.ContainsAny(id, "*?") {
-			return nil, nil, fmt.Errorf("target_key_id %q has a wildcard", id)
-		}
-		if strings.HasPrefix(id, "arn:") {
-			return []string{id}, nil, nil
-		}
-		if strings.HasPrefix(id, "alias/") {
-			return nil, nil, fmt.Errorf("target_key_id must be a key ID or ARN, not an alias")
-		}
-		return []string{fmt.Sprintf("arn:%s:kms:%s:%s:key/%s", c.t.Partition, c.t.Region, c.t.Account, id)}, nil, nil
-	}
-	k, ok := c.refTarget("target_key_id", "aws_kms_key")
+	id, ok := c.rc.Value(c.op, "target_key_id")
 	if !ok {
-		return nil, nil, fmt.Errorf("%q is not known until apply, so asplanned can't scope it; point it at a key in this plan or a fixed key ID", "target_key_id")
+		return nil, nil, fmt.Errorf("%q is not known until apply, so asplanned can't scope it; use a fixed key ID or ARN", "target_key_id")
 	}
-	tags, ok := knownTags(k, tfplan.OpCreate)
-	if !ok || len(tags) == 0 {
-		return nil, nil, fmt.Errorf("the alias points at %s, which has no tags known at plan time; give the key tags so asplanned can limit the alias to it", k.Address)
+	if err := policySafe("target_key_id", id); err != nil {
+		return nil, nil, err
 	}
-	cond := map[string]map[string][]string{"StringEquals": {}}
-	for _, key := range sortedKeys(tags) {
-		cond["StringEquals"]["aws:ResourceTag/"+key] = []string{tags[key]}
+	if strings.HasPrefix(id, "alias/") {
+		return nil, nil, fmt.Errorf("target_key_id must be a key ID or ARN, not an alias")
 	}
-	return []string{fmt.Sprintf("arn:%s:kms:%s:%s:key/*", c.t.Partition, c.t.Region, c.t.Account)}, cond, nil
+	if strings.HasPrefix(id, "arn:") {
+		if !strings.HasPrefix(id, fmt.Sprintf("arn:%s:kms:%s:%s:key/", c.t.Partition, c.t.Region, c.t.Account)) {
+			return nil, nil, fmt.Errorf("target_key_id %q is not a key in this account and Region", id)
+		}
+		return []string{id}, nil, nil
+	}
+	return []string{fmt.Sprintf("arn:%s:kms:%s:%s:key/%s", c.t.Partition, c.t.Region, c.t.Account, id)}, nil, nil
 }

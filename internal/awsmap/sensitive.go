@@ -81,7 +81,11 @@ func (c ctx) iamEntityARNs(key, kind string) (string, []string, error) {
 	if strings.ContainsAny(name, "*?/") {
 		return "", nil, fmt.Errorf("%q has a character IAM names can't have: %q", key, name)
 	}
-	return name, c.iamNameARNs(kind, name, c.plannedPath("aws_iam_"+kind, name)), nil
+	path := c.plannedPath("aws_iam_"+kind, name)
+	if err := policySafe("path", path); err != nil {
+		return "", nil, err
+	}
+	return name, c.iamNameARNs(kind, name, path), nil
 }
 
 // plannedPath returns the path of the IAM entity of this type and name that
@@ -336,6 +340,11 @@ func (c ctx) tagChangeGrants(tagAct, untagAct string, arns []string) ([]Grant, e
 			removed = append(removed, k)
 		}
 	}
+	for _, k := range setKeys {
+		if err := tagSafe(k, after[k]); err != nil {
+			return nil, err
+		}
+	}
 	var gs []Grant
 	if len(setKeys) > 0 {
 		gs = append(gs, Grant{Actions: []string{tagAct}, Resources: arns, Condition: map[string]map[string][]string{
@@ -346,4 +355,80 @@ func (c ctx) tagChangeGrants(tagAct, untagAct string, arns []string) ([]Grant, e
 			"ForAllValues:StringEquals": {"aws:TagKeys": removed}}})
 	}
 	return gs, nil
+}
+
+// tagSafe refuses a tag that would read as a policy variable or wildcard in
+// a condition or ARN.
+func tagSafe(k, v string) error {
+	if err := policySafe("tag key", k); err != nil {
+		return err
+	}
+	return policySafe("tag "+k, v)
+}
+
+// requestTags is the condition that a request sets exactly these tags (and no
+// other keys). It is used for tagging on create, where the resource's ARN
+// may not be known.
+func requestTags(tags map[string]string) (map[string]map[string][]string, error) {
+	cond := map[string]map[string][]string{"StringEquals": {}, "ForAllValues:StringEquals": {"aws:TagKeys": sortedKeys(tags)}}
+	for _, k := range sortedKeys(tags) {
+		if err := tagSafe(k, tags[k]); err != nil {
+			return nil, err
+		}
+		cond["StringEquals"]["aws:RequestTag/"+k] = []string{tags[k]}
+	}
+	return cond, nil
+}
+
+// createTagGrant grants tagAct on arns with exactly the tags the plan gives a
+// new resource, or nothing if it has none.
+func (c ctx) createTagGrant(tagAct string, arns []string) ([]Grant, error) {
+	tags, ok := knownTags(c.rc, c.op)
+	if !ok {
+		return nil, fmt.Errorf("the tags must be known at plan time")
+	}
+	if len(tags) == 0 || len(arns) == 0 {
+		return nil, nil
+	}
+	cond, err := requestTags(tags)
+	if err != nil {
+		return nil, err
+	}
+	return []Grant{{Actions: []string{tagAct}, Resources: arns, Condition: cond}}, nil
+}
+
+// changed reports whether an update changes any of these attributes (or
+// leaves one unknown until apply).
+func (c ctx) changed(keys ...string) bool {
+	for _, k := range keys {
+		if unknownAttr(c.rc, k) || fmt.Sprint(c.rc.Change.Before[k]) != fmt.Sprint(c.rc.Change.After[k]) {
+			return true
+		}
+	}
+	return false
+}
+
+// unknownAttr reports whether any part of an attribute is unknown until apply.
+func unknownAttr(rc tfplan.ResourceChange, key string) bool {
+	return hasTrue(rc.Change.AfterUnknown[key])
+}
+
+func hasTrue(v any) bool {
+	switch x := v.(type) {
+	case bool:
+		return x
+	case []any:
+		for _, e := range x {
+			if hasTrue(e) {
+				return true
+			}
+		}
+	case map[string]any:
+		for _, e := range x {
+			if hasTrue(e) {
+				return true
+			}
+		}
+	}
+	return false
 }
