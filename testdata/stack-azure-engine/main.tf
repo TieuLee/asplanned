@@ -2,8 +2,10 @@
 # while idle. The resource group is created first, outside asplanned.
 #
 #   phase 1: create everything (creates in the group, links to new resources)
-#   phase 2: change tags, add children to existing parents, link to existing
+#   phase 2: change tags, add a child to an existing parent, link to existing
 #            resources (parent-tier creates, exact joins)
+#   sibling: a new security rule and subnet next to existing ones the plan
+#            doesn't change: asplanned refuses before granting
 #   extra:   an unplanned resource, for the refused-change test
 terraform {
   required_providers {
@@ -19,6 +21,7 @@ provider "azurerm" {
 variable "rg" { default = "asplanned-azure-engine-rg" }
 variable "phase" { default = 1 }
 variable "extra" { default = false }
+variable "sibling" { default = false }
 
 locals {
   loc  = "uksouth"
@@ -40,7 +43,7 @@ resource "azurerm_subnet" "s" {
   address_prefixes     = ["10.70.1.0/24"]
 }
 resource "azurerm_subnet" "later" {
-  count                = local.p2
+  count                = var.sibling ? 1 : 0
   name                 = "later"
   resource_group_name  = var.rg
   virtual_network_name = azurerm_virtual_network.v.name
@@ -72,7 +75,7 @@ resource "azurerm_network_security_rule" "https" {
   destination_application_security_group_ids = [azurerm_application_security_group.web.id]
 }
 resource "azurerm_network_security_rule" "ssh" {
-  count                                      = local.p2
+  count                                      = var.sibling ? 1 : 0
   name                                       = "ssh"
   resource_group_name                        = var.rg
   network_security_group_name                = azurerm_network_security_group.n.name
