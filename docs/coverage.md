@@ -64,10 +64,13 @@ you, run, and delete it:
 
 ```bash
 export AWS_PROFILE=my-sandbox
-role=$(tests/coverage/local-aws-role.sh create)
-tests/coverage/run.sh --cloud aws --aws-role "$role"
-tests/coverage/local-aws-role.sh delete
+{ read -r role; read -r boundary; } < <(tests/coverage/local-aws-role.sh create 111122223333)
+tests/coverage/run.sh --cloud aws --aws-role "$role" --aws-boundary "$boundary" --expect-aws-account 111122223333
+tests/coverage/local-aws-role.sh delete 111122223333
 ```
+
+The helper refuses to run unless you are signed in to the account you name. It also creates the
+permissions boundary that the role requires every scenario role to have.
 
 Your current credentials plan, launch asplanned (which assumes the role with the session
 policy) and decode authorization messages; `--plan-aws-profile` gives plan its own.
@@ -124,9 +127,14 @@ identities:
 
 Nothing below exists yet. The identities are named `asplanned-ci-coverage-*`, outside the
 `asplanned-coverage-ci-*` prefix the scenarios may create and change, so the apply role's IAM
-permissions can never reach the identities themselves. Use a **dedicated sandbox AWS account and Azure subscription** with
-nothing else in them: the apply role and the granter are broad by design, because asplanned is
-what is being tested.
+permissions can never reach the identities themselves.
+
+**A dedicated AWS account and Azure subscription are required**, with nothing else in them and
+nothing that trusts them. The apply role and the granter are broad by design, because asplanned
+is what is being tested. Under `--run-as`, the providers under test write the plan file that
+asplanned then scopes, so in CI the apply role and the granter, not asplanned, are the boundary
+that has to hold. `run.sh --expect-aws-account` and `--expect-azure-subscription` refuse to run
+anywhere else.
 
 Replace `ACCOUNT`, `TENANT`, `SUBSCRIPTION` and the object IDs. The default GitHub subject for a
 job in an environment is `repo:geek0ps/asplanned:environment:coverage`. If the repository uses
@@ -150,7 +158,8 @@ JSON
 1. **Settings → Environments → New environment `coverage`.**
    - Deployment branches and tags: **Selected branches**, add `main` only.
    - Required reviewers: the maintainer. Scheduled runs then wait for approval; that is the point.
-   - Environment variables: `COVERAGE_AWS_READER_ROLE`, `COVERAGE_AWS_APPLY_ROLE`,
+   - Environment variables: `COVERAGE_AWS_ACCOUNT_ID`, `COVERAGE_AWS_READER_ROLE`,
+     `COVERAGE_AWS_APPLY_ROLE`, `COVERAGE_AWS_BOUNDARY` (the boundary policy's ARN),
      `COVERAGE_AZURE_TENANT_ID`, `COVERAGE_AZURE_SUBSCRIPTION_ID`,
      `COVERAGE_AZURE_READER_CLIENT_ID`, `COVERAGE_AZURE_GRANTER_CLIENT_ID`,
      `COVERAGE_AZURE_APPLY_CLIENT_ID`.
@@ -187,99 +196,64 @@ Both roles trust only the `coverage` environment of this repository:
 }
 ```
 
-**`asplanned-ci-coverage-reader`** (maximum session 3 hours; plan, leftover check, decoding):
-the AWS managed `ReadOnlyAccess` policy plus
+**`asplanned-ci-coverage-reader`** (maximum session 1 hour; used for plan, the leftover check and
+decoding): the AWS managed `ReadOnlyAccess` policy plus the inline policy
+[`tests/coverage/aws-reader-policy.json`](../tests/coverage/aws-reader-policy.json). That policy
+allows `sts:DecodeAuthorizationMessage` and `tag:GetResources` and denies data reads (S3
+objects, parameters, secrets, KMS decrypt, DynamoDB items, queue messages, log events). The
+providers under test see these credentials during `plan` and can send them out, so they get
+metadata only.
 
-```json
-{
-  "Version": "2012-10-17",
-  "Statement": [{ "Effect": "Allow", "Action": ["sts:DecodeAuthorizationMessage", "tag:GetResources"], "Resource": "*" }]
-}
-```
+**`asplanned-ci-coverage-boundary`**: a managed policy,
+[`tests/coverage/aws-boundary-policy.json`](../tests/coverage/aws-boundary-policy.json). It is the
+permissions boundary every role a scenario creates must have. Within it a role can do anything in
+eu-west-1 except change IAM, assume roles, or touch Organizations or the account.
 
-`ReadOnlyAccess` can read data in the account (S3 objects, parameters); that is why the account
-must hold nothing else. The providers under test see these credentials during `plan`.
+**`asplanned-ci-coverage-apply`** (maximum session 1 hour). Only asplanned assumes it, with the
+plan's session policy. It has the AWS managed `PowerUserAccess` policy (everything except IAM,
+Organizations and account management) plus the inline policy
+[`tests/coverage/aws-apply-policy.json`](../tests/coverage/aws-apply-policy.json) (replace
+`ACCOUNT`):
 
-**`asplanned-ci-coverage-apply`** (maximum session 1 hour; assumed only by asplanned, with the
-plan's session policy, and by the cleanup after a failed scoped destroy): the AWS managed
-`PowerUserAccess` policy (everything except IAM, Organizations and account management) plus this
-inline policy, which allows IAM only for the scenarios' names and asplanned's temporary policies,
-and keeps everything in eu-west-1 (also in
-[`tests/coverage/aws-apply-policy.json`](../tests/coverage/aws-apply-policy.json)):
+- IAM roles only named `asplanned-coverage-ci-*`. They can only be created, or given policies,
+  with `iam:PermissionsBoundary` equal to the boundary above, and the boundary can't be removed.
+- Policies only named `asplanned-coverage-ci-*`, plus asplanned's temporary ones under
+  `/asplanned/`.
+- Only scenario policies may be attached. The boundary may never be attached as a normal policy,
+  which would grant almost everything.
+- `iam:PassRole` only for scenario roles, and only to Lambda, Step Functions and EventBridge.
+- An explicit Deny on the coverage identities, the boundary and OIDC providers.
+- Everything outside IAM and STS only in eu-west-1.
 
-```json
-{
-  "Version": "2012-10-17",
-  "Statement": [
-    {
-      "Sid": "ScenarioRolesAndPolicies",
-      "Effect": "Allow",
-      "Action": [
-        "iam:CreateRole", "iam:DeleteRole", "iam:UpdateRole", "iam:UpdateAssumeRolePolicy",
-        "iam:TagRole", "iam:UntagRole", "iam:PutRolePolicy", "iam:DeleteRolePolicy",
-        "iam:AttachRolePolicy", "iam:DetachRolePolicy",
-        "iam:CreatePolicy", "iam:DeletePolicy", "iam:CreatePolicyVersion", "iam:DeletePolicyVersion",
-        "iam:TagPolicy", "iam:UntagPolicy"
-      ],
-      "Resource": [
-        "arn:aws:iam::ACCOUNT:role/asplanned-coverage-ci-*",
-        "arn:aws:iam::ACCOUNT:policy/asplanned-coverage-ci-*",
-        "arn:aws:iam::ACCOUNT:policy/asplanned/*"
-      ]
-    },
-    {
-      "Sid": "AttachOnlyScenarioPolicies",
-      "Effect": "Deny",
-      "Action": ["iam:AttachRolePolicy", "iam:DetachRolePolicy"],
-      "Resource": "*",
-      "Condition": { "ArnNotLike": { "iam:PolicyARN": "arn:aws:iam::ACCOUNT:policy/asplanned-coverage-ci-*" } }
-    },
-    {
-      "Sid": "PassScenarioRolesToTheirServices",
-      "Effect": "Allow",
-      "Action": "iam:PassRole",
-      "Resource": "arn:aws:iam::ACCOUNT:role/asplanned-coverage-ci-*",
-      "Condition": { "StringEquals": { "iam:PassedToService": ["lambda.amazonaws.com", "states.amazonaws.com", "events.amazonaws.com"] } }
-    },
-    {
-      "Sid": "NeverTheCoverageIdentities",
-      "Effect": "Deny",
-      "Action": "iam:*",
-      "Resource": ["arn:aws:iam::ACCOUNT:role/asplanned-ci-coverage-*", "arn:aws:iam::ACCOUNT:oidc-provider/*"]
-    },
-    { "Sid": "ReadIAM", "Effect": "Allow", "Action": ["iam:Get*", "iam:List*"], "Resource": "*" },
-    {
-      "Sid": "OnlyEuWest1",
-      "Effect": "Deny",
-      "NotAction": ["iam:*", "sts:*", "tag:GetResources"],
-      "Resource": "*",
-      "Condition": { "StringNotEquals": { "aws:RequestedRegion": "eu-west-1" } }
-    }
-  ]
-}
-```
+The CI run passes `--aws-boundary` (asplanned `--boundary`), and the iam, lambda and step-functions
+scenarios set the boundary on their roles.
 
-Scenario roles can still be given any policy by the apply role, so a scoped apply that went
-wrong could leave a privileged role that trusts something it shouldn't. asplanned's post-apply
-IAM check is what catches that, and is part of what these tests exercise. A stronger setup adds
-a permissions boundary: require `iam:PermissionsBoundary` on `CreateRole`, `PutRolePolicy`,
-`AttachRolePolicy` and `UpdateAssumeRolePolicy`, deny `DeleteRolePermissionsBoundary`, set the
-boundary in the scenarios and pass `--boundary` to asplanned. That isn't done yet.
+A scenario role can still be given a trust policy for another account (IAM can't limit what a
+trust policy says). With the boundary, the most such a role could do is what the boundary allows,
+in the sandbox account. Also add, in the AWS organization:
+
+- an SCP on the sandbox account denying `sts:AssumeRole` to principals outside the organization
+  (`aws:PrincipalOrgID`), so a planted trust can't be used from outside;
+- a budget with an alert. `PowerUserAccess` can still start expensive resources in eu-west-1.
 
 #### Azure (sandbox subscription)
 
 Three app registrations, each with a service principal and one federated credential (issuer
 `https://token.actions.githubusercontent.com`, subject
-`repo:geek0ps/asplanned:environment:coverage`). No client secrets.
+`repo:geek0ps/asplanned:environment:coverage`). No client secrets. **Each has its own audience**,
+so a GitHub token for one can't be exchanged for another:
 
 | App | Audience | Role assignments |
 |---|---|---|
-| `asplanned-ci-coverage-reader` | `api://AzureADTokenExchange` | `Reader` on the subscription |
-| `asplanned-ci-coverage-apply` | `api://AzureADTokenExchange` | **none** (asplanned refuses to run if it has any) |
-| `asplanned-ci-coverage-granter` | `api://asplanned-coverage-granter` | the two custom roles below, on the subscription |
+| `asplanned-ci-coverage-reader` | `api://asplanned-coverage-reader` | `Reader` on the subscription |
+| `asplanned-ci-coverage-apply` | `api://AzureADTokenExchange` (what asplanned `--github-oidc` requests) | **none** (asplanned refuses to run if it has any) |
+| `asplanned-ci-coverage-granter` | `api://asplanned-coverage-granter` | the custom role below, on the subscription |
 
-The granter's different audience means the apply identity's token can't be exchanged for the
-granter's. Its login is used only by asplanned and by `run.sh` (cleanup), never by Terraform.
+This matters because `azure/login` stores the GitHub token in the Azure CLI's config directory,
+and `tfrun` gets a copy of the reader's for `terraform plan`. A provider can read that token, but
+it only works for the reader. The token asplanned gives Terraform during an apply only works for
+the apply identity. The granter's login is used only by asplanned and by `run.sh`, never by
+Terraform.
 
 ```bash
 az ad app federated-credential create --id APP_ID --parameters '{
@@ -341,13 +315,25 @@ Access Control Administrator. It can still put any actions in a custom role it c
 can't limit what a custom role contains), and the cleanup role's `*/delete` makes it close to
 Owner for deletes. What keeps that safe is that only asplanned and `run.sh` hold the granter's
 login, in a directory `tfrun` can't read; the apply identity's token reaches Terraform only while
-asplanned's roles for the plan exist. In CI the cleanup role is only needed if you delete
-leftovers from the workflow; you can leave it out and delete them by hand.
+asplanned's roles for the plan exist. CI runs with `--no-cleanup-fallback`, so **leave the cleanup role out in
+CI** and delete leftovers by hand; it is only for local runs.
+
+asplanned finds the granter with `DefaultAzureCredential`. On a runner with a managed identity
+(a self-hosted Azure VM) that identity would come before the Azure CLI login, so use GitHub-hosted
+runners or one without a managed identity. Because the granter is a CLI login, it can't renew
+once the stored GitHub token has expired (an asplanned follow-up: an explicit granter
+credential).
 
 ### Limits
 
 - Azure CLI logins from `azure/login` rely on a GitHub token that expires. Entra access tokens
   last about an hour, so keep the Azure job short (it takes about 30 to 45 minutes with four
   scenarios, most of it waiting for role assignments to take effect).
+- `run.sh` lists leftovers and writes the report on every exit, including errors, cancels and
+  timeouts. It doesn't destroy the scenario that was running, so check the summary after a failed
+  or cancelled run.
+- With `--run-as`, scenarios don't share a provider cache (the other user could replace a cached
+  provider), and each Terraform call gets a fresh home directory and a CLI config file it can't
+  change.
 - The tagging API can list deleted AWS resources for a while, so the leftover list can have false
   positives right after a run.

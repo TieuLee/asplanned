@@ -1,0 +1,24 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    { "Sid": "UpToTheRolesOwnPolicies", "Effect": "Allow", "Action": "*", "Resource": "*" },
+    {
+      "Sid": "NoIAMOrAccountChanges",
+      "Effect": "Deny",
+      "Action": [
+        "iam:Add*", "iam:Attach*", "iam:Change*", "iam:Create*", "iam:Deactivate*", "iam:Delete*", "iam:Detach*",
+        "iam:Enable*", "iam:Pass*", "iam:Put*", "iam:Remove*", "iam:Reset*", "iam:Set*", "iam:Tag*", "iam:Untag*",
+        "iam:Update*", "iam:Upload*", "sts:AssumeRole", "sts:AssumeRoleWithWebIdentity", "sts:AssumeRoleWithSAML",
+        "organizations:*", "account:*"
+      ],
+      "Resource": "*"
+    },
+    {
+      "Sid": "OnlyEuWest1",
+      "Effect": "Deny",
+      "NotAction": ["iam:*", "sts:*"],
+      "Resource": "*",
+      "Condition": { "StringNotEquals": { "aws:RequestedRegion": "eu-west-1" } }
+    }
+  ]
+}

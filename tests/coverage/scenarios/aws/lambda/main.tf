@@ -30,4 +30,5 @@ module "lambda" {
   memory_size                       = local.updated ? 256 : 128
   environment_variables             = local.updated ? { STAGE = "update" } : {}
   cloudwatch_logs_retention_in_days = 1
+  role_permissions_boundary         = var.boundary_arn
 }

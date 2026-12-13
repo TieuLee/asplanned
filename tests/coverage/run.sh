@@ -23,6 +23,9 @@
 #                               instead of this process's AWS credentials
 #   --aws-region R              default eu-west-1
 #   --no-tag                    don't pass --tag (resources outside the exact tier get actions only)
+#   --aws-boundary ARN          permissions boundary every scenario role gets (asplanned --boundary);
+#                               the CI apply role requires it (docs/coverage.md)
+#   --expect-aws-account ID     refuse to run unless the plan credentials and --aws-role are in this account
 #   --plan-aws-profile P        credentials for terraform plan and decoding messages
 #                               (default: this process's AWS credentials)
 #
@@ -34,6 +37,7 @@
 #                               ASPLANNED_AZURE_CLIENT_SECRET must be set
 #   --azure-location L          default northeurope
 #   --plan-azure-config-dir D   Azure CLI config dir for terraform plan (default: the granter's)
+#   --expect-azure-subscription S  refuse to run unless the granter's login and --azure-subscription match S
 #   The granter is whatever Azure CLI login AZURE_CONFIG_DIR (or ~/.azure) holds.
 #
 # Exit codes: 0 finished (gaps are in the report), 2 usage, 4 something was left behind.
@@ -45,7 +49,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/../.." && pwd)
 
 cloud=all out="" tf=tofu asplanned="" run_id="" include_billable=0 run_as="" cleanup_fallback=1 update_locks=0
-aws_role="" aws_oidc=0 aws_region=eu-west-1 use_tag=1 plan_aws_profile=""
+aws_role="" aws_oidc=0 aws_region=eu-west-1 use_tag=1 plan_aws_profile="" aws_boundary="" expect_account="" expect_sub=""
 az_client="" az_tenant="" az_sub="" az_oidc=0 az_location=northeurope plan_az_dir=""
 scenarios=()
 
@@ -65,6 +69,9 @@ while [ $# -gt 0 ]; do
     --aws-oidc) aws_oidc=1 ;;
     --aws-region) aws_region=$2; shift ;;
     --no-tag) use_tag=0 ;;
+    --aws-boundary) aws_boundary=$2; shift ;;
+    --expect-aws-account) expect_account=$2; shift ;;
+    --expect-azure-subscription) expect_sub=$2; shift ;;
     --plan-aws-profile) plan_aws_profile=$2; shift ;;
     --azure-client-id) az_client=$2; shift ;;
     --azure-tenant-id) az_tenant=$2; shift ;;
@@ -142,9 +149,13 @@ if [ -z "$asplanned" ]; then
 fi
 (cd "$repo" && go build -o "$out/bin/coverage-report" ./tests/coverage/report)
 
-# One provider cache for every scenario.
-cache="${TF_PLUGIN_CACHE_DIR:-$out/plugin-cache}"
-mkdir -p "$cache"
+# One provider cache for every scenario. Not with --run-as: the other user
+# could replace a cached provider for later scenarios.
+cache=""
+if [ -z "$run_as" ]; then
+  cache="${TF_PLUGIN_CACHE_DIR:-$out/plugin-cache}"
+  mkdir -p "$cache"
+fi
 
 # The Terraform that asplanned starts. Its name starts with the binary's name
 # so asplanned also uses it for `show -json`. With --run-as it switches user
@@ -155,11 +166,18 @@ if [ -n "$run_as" ]; then
   id "$run_as" >/dev/null || die "user $run_as doesn't exist"
   sudo -n -u "$run_as" true || die "can't sudo to $run_as without a password"
   sudo -n -u "$run_as" test -x "$tf_path" || die "$run_as can't run $tf_path"
+  # Each call gets a fresh, empty home and a CLI config file the other user
+  # can't change, so nothing one stage writes (~/.tofurc dev_overrides,
+  # provider_installation) affects the next. work/ stays this user's; each
+  # scenario's directory is handed over in prepare.
+  : > "$out/tofurc"
+  chmod 644 "$out/tofurc"
+  chmod 711 "$out/work"
   cat > "$wrapper" <<EOF
 #!/usr/bin/env bash
-exec sudo -n -H -u '$run_as' --preserve-env=$pass_vars -- '$tf_path' "\$@"
+h=\$(sudo -n -u '$run_as' mktemp -d /tmp/tfrun-home.XXXXXX) || exit 1
+exec sudo -n -u '$run_as' --preserve-env=$pass_vars -- /usr/bin/env HOME="\$h" TF_CLI_CONFIG_FILE='$out/tofurc' '$tf_path' "\$@"
 EOF
-  sudo -n chown -R "$run_as" "$cache" "$out/work"
 else
   cat > "$wrapper" <<EOF
 #!/usr/bin/env bash
@@ -200,10 +218,23 @@ with_env() {
     keep=" ${base_vars[*]} "
     for v in $(compgen -e); do [[ "$keep" == *" $v "* ]] || unset "$v"; done
     for x in ${kv[@]+"${kv[@]}"}; do export "${x?}"; done
-    export TF_PLUGIN_CACHE_DIR="$cache" TF_IN_AUTOMATION=1 TF_INPUT=0
+    if [ -n "$cache" ]; then export TF_PLUGIN_CACHE_DIR="$cache"; fi
+    export TF_IN_AUTOMATION=1 TF_INPUT=0
     exec "$@"
   )
 }
+
+# Refuse to run in the wrong account or subscription. IDs aren't printed.
+if [ -n "$expect_account" ] && [ $want_aws = 1 ]; then
+  got=$(with_env "${plan_aws[@]}" -- aws sts get-caller-identity --query Account --output text) || die "can't check the AWS account"
+  role_account=$(cut -d: -f5 <<< "$aws_role")
+  [ "$got" = "$expect_account" ] && [ "$role_account" = "$expect_account" ] ||
+    die "the plan credentials or --aws-role are not in the expected AWS account"
+fi
+if [ -n "$expect_sub" ] && [ $want_azure = 1 ]; then
+  got=$(az account show --subscription "$az_sub" --query id -o tsv) || die "can't check the Azure subscription"
+  [ "$got" = "$expect_sub" ] && [ "$az_sub" = "$expect_sub" ] || die "the granter's login or --azure-subscription is not the expected subscription"
+fi
 
 # AWS credentials of the apply role without a session policy, only to clean
 # up after a failed scoped destroy.
@@ -254,6 +285,7 @@ exec_aws() { # exec_aws DIR RES NAME PLANFILE
   local args=(exec --role "$aws_role" --plan "$4" --region "$aws_region")
   [ $use_tag = 1 ] && args+=(--tag "asplanned-coverage-run=$run_id")
   [ $aws_oidc = 1 ] && args+=(--github-oidc)
+  [ -n "$aws_boundary" ] && args+=(--boundary "$aws_boundary")
   stage "$1" "$2" "$3" "$asplanned" "${args[@]}" -- "$wrapper" apply -json -input=false "$4"
 }
 
@@ -273,8 +305,8 @@ prepare() {
   cp "$src"/*.tf "$here/scenarios/$c/_common/common.tf" "$dir/"
   [ -f "$src/.terraform.lock.hcl" ] && cp "$src/.terraform.lock.hcl" "$dir/"
   if [ "$c" = aws ]; then
-    jq -n --arg p "$prefix-$name" --arg r "$aws_region" --arg t "$run_id" \
-      '{prefix: $p, region: $r, tag_value: $t}' > "$vf"
+    jq -n --arg p "$prefix-$name" --arg r "$aws_region" --arg t "$run_id" --arg b "$aws_boundary" \
+      '{prefix: $p, region: $r, tag_value: $t} + (if $b == "" then {} else {boundary_arn: $b} end)' > "$vf"
   else
     jq -n --arg p "$prefix-$name" --arg s "$az_sub" --arg g "$prefix-rg" --arg l "$az_location" \
       '{prefix: $p, subscription_id: $s, resource_group_name: $g, location: $l}' > "$vf"
@@ -358,7 +390,8 @@ cleanup() { # cleanup CLOUD DIR RES NAME
       "$wrapper" destroy -json -auto-approve -input=false -lock=false -var-file="$vars/$c/$(basename "$dir").tfvars.json"
   elif [ "$name" = _rg ]; then
     # The granter's login (or the cleanup identity in CI) deletes the group.
-    stage "$dir" "$res" cleanup az group delete --subscription "$az_sub" --name "$prefix-rg" --yes
+    # Not from the work directory: az is Python and would import from it.
+    stage "$out" "$res" cleanup az group delete --subscription "$az_sub" --name "$prefix-rg" --yes
   else
     # Resources in the group go with it in the _rg cleanup.
     echo "deferred to the resource group cleanup" > "$res/cleanup.log"
@@ -377,6 +410,43 @@ cleanup() { # cleanup CLOUD DIR RES NAME
   echo "run_as=${run_as:-same user}"
 } > "$out/run.env"
 log "run $run_id: ${#selected[@]} scenarios; output in $out"
+
+# --- Leftovers and report, on every exit (errors, cancels, timeouts) -------
+
+finished=0
+finish() {
+  local rc=$?
+  [ $finished = 1 ] && return $rc
+  finished=1
+  set +e
+  [ -n "$run_as" ] && sudo -n pkill -KILL -u "$run_as" 2>/dev/null
+  : > "$out/leftovers.txt"
+  if [ $want_aws = 1 ]; then
+    with_env ${plan_aws[@]+"${plan_aws[@]}"} -- aws resourcegroupstaggingapi get-resources --tag-filters "Key=asplanned-coverage-run,Values=$run_id" \
+      --query 'ResourceTagMappingList[].ResourceARN' --output text >> "$out/leftovers.txt" 2>/dev/null || echo "couldn't list tagged AWS resources" >> "$out/leftovers.txt"
+    with_env ${plan_aws[@]+"${plan_aws[@]}"} -- aws iam list-roles --query "Roles[?starts_with(RoleName, '$prefix')].Arn" --output text >> "$out/leftovers.txt" 2>/dev/null || true
+    with_env ${plan_aws[@]+"${plan_aws[@]}"} -- aws iam list-policies --scope Local --query "Policies[?starts_with(PolicyName, '$prefix')].Arn" --output text >> "$out/leftovers.txt" 2>/dev/null || true
+  fi
+  if [ $want_azure = 1 ]; then
+    az group list --subscription "$az_sub" --query "[?starts_with(name, '$prefix')].name" -o tsv >> "$out/leftovers.txt" 2>/dev/null || echo "couldn't list Azure resource groups" >> "$out/leftovers.txt"
+  fi
+  sed -i.bak '/^[[:space:]]*$/d; /^None$/d' "$out/leftovers.txt" && rm -f "$out/leftovers.txt.bak"
+  # The tagging API can list deleted resources for a while; say so rather than fail.
+  if [ -s "$out/leftovers.txt" ]; then
+    log "possibly left behind (the AWS tagging API can lag after deletes):"
+    sed 's/[0-9]\{12\}/{account}/g' "$out/leftovers.txt" >&2
+  fi
+
+
+  with_env ${plan_aws[@]+"${plan_aws[@]}"} -- "$out/bin/coverage-report" $([ $want_aws = 1 ] && echo -decode-aws) "$out" || true
+  log "report: $out/report.md"
+  if [ $rc != 0 ] && [ $rc != 4 ]; then
+    log "stopped early (exit $rc); the Azure resource group and anything listed above may need deleting by hand"
+  fi
+  return $rc
+}
+trap finish EXIT
+trap 'exit 130' INT TERM
 
 # --- Run ------------------------------------------------------------------
 
@@ -412,29 +482,6 @@ if [ $azure_rg -ge 1 ]; then
   rmwork "$d/.terraform"
 fi
 
-# --- Leftovers ------------------------------------------------------------
-
-: > "$out/leftovers.txt"
-if [ $want_aws = 1 ]; then
-  with_env ${plan_aws[@]+"${plan_aws[@]}"} -- aws resourcegroupstaggingapi get-resources --tag-filters "Key=asplanned-coverage-run,Values=$run_id" \
-    --query 'ResourceTagMappingList[].ResourceARN' --output text >> "$out/leftovers.txt" 2>/dev/null || echo "couldn't list tagged AWS resources" >> "$out/leftovers.txt"
-  with_env ${plan_aws[@]+"${plan_aws[@]}"} -- aws iam list-roles --query "Roles[?starts_with(RoleName, '$prefix')].Arn" --output text >> "$out/leftovers.txt" 2>/dev/null || true
-  with_env ${plan_aws[@]+"${plan_aws[@]}"} -- aws iam list-policies --scope Local --query "Policies[?starts_with(PolicyName, '$prefix')].Arn" --output text >> "$out/leftovers.txt" 2>/dev/null || true
-fi
-if [ $want_azure = 1 ]; then
-  az group list --subscription "$az_sub" --query "[?starts_with(name, '$prefix')].name" -o tsv >> "$out/leftovers.txt" 2>/dev/null || echo "couldn't list Azure resource groups" >> "$out/leftovers.txt"
-fi
-sed -i.bak '/^[[:space:]]*$/d; /^None$/d' "$out/leftovers.txt" && rm -f "$out/leftovers.txt.bak"
-# The tagging API can list deleted resources for a while; say so rather than fail.
-if [ -s "$out/leftovers.txt" ]; then
-  log "possibly left behind (the AWS tagging API can lag after deletes):"
-  sed 's/[0-9]\{12\}/{account}/g' "$out/leftovers.txt" >&2
-fi
-
-# --- Report ---------------------------------------------------------------
-
-with_env ${plan_aws[@]+"${plan_aws[@]}"} -- "$out/bin/coverage-report" $([ $want_aws = 1 ] && echo -decode-aws) "$out" || true
-log "report: $out/report.md"
 [ $left = 0 ] || exit 4
 }
 # One line, so bash parses it whole and exits before reading past it.

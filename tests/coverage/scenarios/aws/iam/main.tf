@@ -24,8 +24,9 @@ module "policy" {
 module "role" {
   source = "git::https://github.com/terraform-aws-modules/terraform-aws-iam.git//modules/iam-role?ref=b14e67d712ffe778cee3e6861b39e6a9c0502fe7" # v6.12.0
 
-  name            = "${var.prefix}-role"
-  use_name_prefix = false
+  name                 = "${var.prefix}-role"
+  use_name_prefix      = false
+  permissions_boundary = var.boundary_arn
 
   trust_policy_permissions = {
     lambda = {

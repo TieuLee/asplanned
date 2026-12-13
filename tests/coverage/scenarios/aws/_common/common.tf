@@ -27,6 +27,12 @@ variable "region" {
   default = "eu-west-1"
 }
 
+variable "boundary_arn" {
+  description = "Permissions boundary every role the scenario creates must have (asplanned exec --boundary). null for none."
+  type        = string
+  default     = null
+}
+
 variable "tag_key" {
   description = "Tag every resource carries, passed to asplanned exec --tag."
   type        = string

@@ -61,6 +61,10 @@ jobs:
         with:
           tofu_version: 1.13.11
           tofu_wrapper: false
+      - name: Mask IDs in the logs
+        env:
+          IDS: ${{ vars.COVERAGE_AWS_ACCOUNT_ID }}
+        run: tests/coverage/ci-setup.sh mask "$IDS"
       - name: Validate inputs
         run: tests/coverage/ci-setup.sh validate "$SCENARIOS"
       - name: Create the tfrun user and block metadata endpoints for it
@@ -72,15 +76,20 @@ jobs:
         with:
           role-to-assume: ${{ vars.COVERAGE_AWS_READER_ROLE }}
           role-session-name: asplanned-coverage-reader
-          role-duration-seconds: 10800
+          role-duration-seconds: 3600
           aws-region: eu-west-1
+          mask-aws-account-id: true
       - name: Run AWS scenarios
         env:
           APPLY_ROLE: ${{ vars.COVERAGE_AWS_APPLY_ROLE }}
+          BOUNDARY: ${{ vars.COVERAGE_AWS_BOUNDARY }}
+          ACCOUNT: ${{ vars.COVERAGE_AWS_ACCOUNT_ID }}
         run: |
-          # shellcheck disable=SC2086 # SCENARIOS was validated above
+          set -f # SCENARIOS was validated above; split it on spaces, no globbing
+          # shellcheck disable=SC2086
           tests/coverage/run.sh --cloud aws --run-as tfrun --tf tofu \
             --out /srv/coverage/out --aws-role "$APPLY_ROLE" --aws-oidc --aws-region eu-west-1 \
+            --aws-boundary "$BOUNDARY" --expect-aws-account "$ACCOUNT" \
             --no-cleanup-fallback -- $SCENARIOS
       - name: Summary
         if: always()
@@ -119,6 +128,13 @@ jobs:
         with:
           tofu_version: 1.13.11
           tofu_wrapper: false
+      - name: Mask IDs in the logs
+        env:
+          IDS: >-
+            ${{ vars.COVERAGE_AZURE_TENANT_ID }} ${{ vars.COVERAGE_AZURE_SUBSCRIPTION_ID }}
+            ${{ vars.COVERAGE_AZURE_READER_CLIENT_ID }} ${{ vars.COVERAGE_AZURE_GRANTER_CLIENT_ID }}
+            ${{ vars.COVERAGE_AZURE_APPLY_CLIENT_ID }}
+        run: tests/coverage/ci-setup.sh mask "$IDS"
       - name: Validate inputs
         run: tests/coverage/ci-setup.sh validate "$SCENARIOS"
       - name: Create the tfrun user and block metadata endpoints for it
@@ -127,7 +143,8 @@ jobs:
         # Sets READER_DIR and GRANTER_DIR for the later steps.
         run: tests/coverage/ci-setup.sh azdirs "$RUNNER_TEMP/az-reader" "$RUNNER_TEMP/az-granter"
       # Reader: Reader on the coverage subscription, for terraform plan. tfrun
-      # gets a copy of its login.
+      # gets a copy of its login. Its own audience, so the GitHub token that
+      # copy holds can't be exchanged for the apply identity or the granter.
       - uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
         env:
           AZURE_CONFIG_DIR: ${{ env.READER_DIR }}
@@ -135,6 +152,7 @@ jobs:
           client-id: ${{ vars.COVERAGE_AZURE_READER_CLIENT_ID }}
           tenant-id: ${{ vars.COVERAGE_AZURE_TENANT_ID }}
           subscription-id: ${{ vars.COVERAGE_AZURE_SUBSCRIPTION_ID }}
+          audience: api://asplanned-coverage-reader
       # Granter: creates the temporary roles. A different audience from the
       # apply identity's, so a token for one can't be used for the other.
       # Its login stays readable by this user only.
@@ -155,11 +173,13 @@ jobs:
           TENANT_ID: ${{ vars.COVERAGE_AZURE_TENANT_ID }}
           SUBSCRIPTION_ID: ${{ vars.COVERAGE_AZURE_SUBSCRIPTION_ID }}
         run: |
-          # shellcheck disable=SC2086 # SCENARIOS was validated above
+          set -f # SCENARIOS was validated above; split it on spaces, no globbing
+          # shellcheck disable=SC2086
           tests/coverage/run.sh --cloud azure --run-as tfrun --tf tofu \
             --out /srv/coverage/out --azure-oidc \
             --azure-client-id "$APPLY_CLIENT_ID" --azure-tenant-id "$TENANT_ID" --azure-subscription "$SUBSCRIPTION_ID" \
             --plan-azure-config-dir /srv/coverage/az-reader --no-cleanup-fallback \
+            --expect-azure-subscription "$SUBSCRIPTION_ID" \
             -- $SCENARIOS
       - name: Summary
         if: always()

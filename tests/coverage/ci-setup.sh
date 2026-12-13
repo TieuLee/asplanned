@@ -4,8 +4,14 @@
 set -euo pipefail
 
 case "${1:-}" in
+  mask)
+    # Identity IDs aren't secrets, but keep them out of public logs.
+    set -f
+    for id in ${2:-}; do echo "::add-mask::$id"; done
+    ;;
   validate)
     # Scenario names come from a workflow_dispatch input: allow only names.
+    set -f # no glob expansion of the input
     for s in ${2:-}; do
       [[ "$s" =~ ^(aws/|azure/)?[a-z0-9][a-z0-9-]*$ ]] || { echo "invalid scenario name: $s" >&2; exit 1; }
     done
@@ -56,5 +62,5 @@ case "${1:-}" in
     fi
     ;;
   *)
-    echo "usage: ci-setup.sh validate|user|azdirs|share|summary ..." >&2; exit 2 ;;
+    echo "usage: ci-setup.sh mask|validate|user|azdirs|share|summary ..." >&2; exit 2 ;;
 esac

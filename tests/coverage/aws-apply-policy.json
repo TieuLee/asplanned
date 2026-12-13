@@ -2,19 +2,40 @@
   "Version": "2012-10-17",
   "Statement": [
     {
-      "Sid": "ScenarioRolesAndPolicies",
+      "Sid": "ScenarioRolesOnlyWithTheBoundary",
       "Effect": "Allow",
       "Action": [
         "iam:CreateRole",
-        "iam:DeleteRole",
-        "iam:UpdateRole",
-        "iam:UpdateAssumeRolePolicy",
-        "iam:TagRole",
-        "iam:UntagRole",
+        "iam:PutRolePermissionsBoundary",
         "iam:PutRolePolicy",
         "iam:DeleteRolePolicy",
         "iam:AttachRolePolicy",
-        "iam:DetachRolePolicy",
+        "iam:DetachRolePolicy"
+      ],
+      "Resource": "arn:aws:iam::ACCOUNT:role/asplanned-coverage-ci-*",
+      "Condition": {
+        "StringEquals": {
+          "iam:PermissionsBoundary": "arn:aws:iam::ACCOUNT:policy/asplanned-ci-coverage-boundary"
+        }
+      }
+    },
+    {
+      "Sid": "ScenarioRolesOther",
+      "Effect": "Allow",
+      "Action": [
+        "iam:DeleteRole",
+        "iam:UpdateRole",
+        "iam:UpdateRoleDescription",
+        "iam:UpdateAssumeRolePolicy",
+        "iam:TagRole",
+        "iam:UntagRole"
+      ],
+      "Resource": "arn:aws:iam::ACCOUNT:role/asplanned-coverage-ci-*"
+    },
+    {
+      "Sid": "ScenarioAndTemporaryPolicies",
+      "Effect": "Allow",
+      "Action": [
         "iam:CreatePolicy",
         "iam:DeletePolicy",
         "iam:CreatePolicyVersion",
@@ -23,7 +44,6 @@
         "iam:UntagPolicy"
       ],
       "Resource": [
-        "arn:aws:iam::ACCOUNT:role/asplanned-coverage-ci-*",
         "arn:aws:iam::ACCOUNT:policy/asplanned-coverage-ci-*",
         "arn:aws:iam::ACCOUNT:policy/asplanned/*"
       ]
@@ -41,6 +61,33 @@
           "iam:PolicyARN": "arn:aws:iam::ACCOUNT:policy/asplanned-coverage-ci-*"
         }
       }
+    },
+    {
+      "Sid": "NeverAttachTheBoundary",
+      "Effect": "Deny",
+      "Action": "iam:AttachRolePolicy",
+      "Resource": "*",
+      "Condition": {
+        "ArnLike": {
+          "iam:PolicyARN": "arn:aws:iam::ACCOUNT:policy/asplanned-ci-coverage-*"
+        }
+      }
+    },
+    {
+      "Sid": "NeverRemoveTheBoundary",
+      "Effect": "Deny",
+      "Action": "iam:DeleteRolePermissionsBoundary",
+      "Resource": "*"
+    },
+    {
+      "Sid": "NeverTheCoverageIdentitiesOrBoundary",
+      "Effect": "Deny",
+      "Action": "iam:*",
+      "Resource": [
+        "arn:aws:iam::ACCOUNT:role/asplanned-ci-coverage-*",
+        "arn:aws:iam::ACCOUNT:policy/asplanned-ci-coverage-*",
+        "arn:aws:iam::ACCOUNT:oidc-provider/*"
+      ]
     },
     {
       "Sid": "PassScenarioRolesToTheirServices",
