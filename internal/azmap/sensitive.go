@@ -4,9 +4,11 @@ package azmap
 // storage accounts, and the use of user-assigned managed identities. The
 // generic table refuses them because each can give someone access the plan
 // doesn't show. They are mapped by hand here, and each comes with what
-// asplanned must check with Azure before the run (Exclusive, the role
-// assignments' role definitions) and after it (RoleAssignments, Vaults): see
-// internal/azsens.
+// asplanned must check with Azure before the run (Checks, the role
+// assignments' role definitions) and after it (RoleAssignments,
+// Vaults): see
+// internal/azsens. Creates granted on a whole resource group go through
+// Map's Checks: the group must hold no other resource of the type.
 
 import (
 	"encoding/json"
@@ -49,13 +51,6 @@ type RoleAssignment struct {
 	PrincipalType  string
 	Condition      string // the assignment's own ABAC condition, if any
 	ConditionVer   string
-}
-
-// Exclusive asks asplanned to check, before the run, that a resource group
-// has no existing resource of Type: a create of a sensitive type is granted
-// on the whole group, and must not reach other resources of that type.
-type Exclusive struct {
-	Address, Group, Type string
 }
 
 // AccessPolicy is one Key Vault access policy.
@@ -116,6 +111,7 @@ type mapper struct {
 	setTier  func(addr string, tr Tier)
 	scopeFor func(a armID) (armID, Tier)
 	refs     func(rc tfplan.ResourceChange, a armID)
+	check    func(addr string, scope armID, typ, reason string)
 }
 
 // sensitive maps the types handled here. Each handler is given every
@@ -463,7 +459,7 @@ func (m *mapper) createOrExact(rc tfplan.ResourceChange, op tfplan.Op, arm strin
 		if !m.add(addr, g.String(), writes...) {
 			return armID{}, false
 		}
-		m.res.Exclusive = append(m.res.Exclusive, Exclusive{Address: addr, Group: g.String(), Type: arm})
+		m.check(addr, g, arm, "creating one grants write on every "+arm+" in the group, which can give access to their data")
 		m.setTier(addr, TierGroup)
 	case tfplan.OpDelete:
 		if !m.add(addr, a.String(), arm+"/delete") {
@@ -648,7 +644,7 @@ func (m *mapper) accessPolicy(rc tfplan.ResourceChange) {
 			return
 		}
 		if tr != TierExact {
-			m.res.Exclusive = append(m.res.Exclusive, Exclusive{Address: addr, Group: scope.String(), Type: vaultType})
+			m.check(addr, scope, vaultType, "the vault is new, so accessPolicies/write is granted on every vault in the group")
 			m.setTier(addr, TierGroup)
 		} else {
 			m.setTier(addr, TierExact)
@@ -815,4 +811,19 @@ func configures(p *tfplan.Plan, rc tfplan.ResourceChange, arg string) bool {
 	}
 	walk(p.Configuration.RootModule, "")
 	return found
+}
+
+// The generated table only has list versions for the types it supports.
+func init() {
+	if table.Versions == nil {
+		table.Versions = map[string]string{}
+	}
+	for t, v := range map[string]string{
+		"microsoft.keyvault/vaults":         "2023-07-01",
+		"microsoft.storage/storageaccounts": "2023-05-01",
+	} {
+		if table.Versions[t] == "" {
+			table.Versions[t] = v
+		}
+	}
 }

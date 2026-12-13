@@ -74,15 +74,15 @@ func (c *Client) once(ctx context.Context, method, path string, body, out any) (
 		}
 		r = bytes.NewReader(b)
 	}
-	url := Endpoint + path
+	u := Endpoint + path
 	if !strings.Contains(path, "api-version=") {
 		sep := "?"
 		if strings.Contains(path, "?") {
 			sep = "&"
 		}
-		url += sep + "api-version=" + apiVersion
+		u += sep + "api-version=" + apiVersion
 	}
-	req, err := http.NewRequestWithContext(ctx, method, url, r)
+	req, err := http.NewRequestWithContext(ctx, method, u, r)
 	if err != nil {
 		return 0, err
 	}
@@ -277,6 +277,11 @@ func (c *Client) Grant(ctx context.Context, runID, principal string, scopes map[
 		for {
 			_, err := c.do(ctx, http.MethodPut, raID, ra, nil)
 			if err == nil {
+				break
+			}
+			// The ID is new to this run, so if Azure says it exists, an
+			// earlier try created it and its answer was lost.
+			if strings.Contains(err.Error(), "RoleAssignmentExists") {
 				break
 			}
 			if !strings.Contains(err.Error(), "RoleDefinitionDoesNotExist") && !strings.Contains(err.Error(), "PrincipalNotFound") || time.Now().After(deadline) {
@@ -534,4 +539,74 @@ func (c *Client) Assignments(ctx context.Context, scope string) ([]Assignment, e
 		}
 	}
 	return out, nil
+}
+
+// Check runs the plan's checks with the granter's credentials: each lists
+// the resources a grant on a whole group or parent would cover, and fails
+// if any of them is not one the plan changes. Anything it can't list fails.
+func (c *Client) Check(ctx context.Context, checks []azmap.Check) error {
+	var errs []error
+	for _, ch := range checks {
+		ids := []string{ch.Scope}
+		for _, st := range ch.Steps {
+			var next []string
+			for _, id := range ids {
+				got, err := c.list(ctx, id+st.Suffix+"?api-version="+st.APIVersion)
+				if err != nil {
+					return fmt.Errorf("checking %s: %w", ch, err)
+				}
+				next = append(next, got...)
+			}
+			ids = next
+		}
+		var other []string
+		for _, id := range ids {
+			if !ch.Allowed[strings.ToLower(id)] {
+				other = append(other, id)
+			}
+		}
+		if len(other) > 0 {
+			sort.Strings(other)
+			errs = append(errs, fmt.Errorf("%s: %s, and the plan doesn't change these:\n    %s", ch.Address, ch.Reason, strings.Join(other, "\n    ")))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// list returns the IDs in a list response, following nextLink on the same
+// endpoint only (the token goes with each request).
+func (c *Client) list(ctx context.Context, path string) ([]string, error) {
+	var ids []string
+	for path != "" {
+		var out struct {
+			Value []struct {
+				ID string `json:"id"`
+			} `json:"value"`
+			NextLink string `json:"nextLink"`
+		}
+		code, err := c.do(ctx, http.MethodGet, path, nil, &out)
+		if err != nil {
+			return nil, err
+		}
+		if code == http.StatusNotFound {
+			// A wrong path must not look like an empty list.
+			return nil, fmt.Errorf("GET %s: not found", path)
+		}
+		for _, v := range out.Value {
+			if v.ID == "" {
+				return nil, fmt.Errorf("GET %s: an item has no ID", path)
+			}
+			ids = append(ids, v.ID)
+		}
+		cur := path
+		path = ""
+		if out.NextLink != "" {
+			p, ok := strings.CutPrefix(out.NextLink, Endpoint+"/")
+			if !ok {
+				return nil, fmt.Errorf("GET %s: nextLink leaves %s", cur, Endpoint)
+			}
+			path = "/" + p
+		}
+	}
+	return ids, nil
 }

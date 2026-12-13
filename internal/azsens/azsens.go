@@ -207,28 +207,6 @@ func Vet(ctx context.Context, api API, res azmap.Result, o Options) (*Checked, [
 		}
 	}
 
-	for _, ex := range res.Exclusive {
-		var list struct {
-			Value []struct {
-				ID string `json:"id"`
-			} `json:"value"`
-		}
-		path := ex.Group + "/resources?api-version=2021-04-01&$filter=" + url.QueryEscape("resourceType eq '"+ex.Type+"'")
-		if _, err := api.Get(ctx, path, &list); err != nil {
-			return nil, nil, fmt.Errorf("%s: listing %s in %s: %w", ex.Address, ex.Type, ex.Group, err)
-		}
-		var others []string
-		for _, r := range list.Value {
-			if !strings.EqualFold(r.ID, ex.Group) {
-				others = append(others, r.ID)
-			}
-		}
-		if len(others) > 0 {
-			sort.Strings(others)
-			bad(ex.Address, "creating a %s is granted on the whole resource group, which already has %s; create it in a resource group with no other %s",
-				ex.Type, strings.Join(others, ", "), ex.Type)
-		}
-	}
 	if len(problems) > 0 {
 		return nil, problems, nil
 	}

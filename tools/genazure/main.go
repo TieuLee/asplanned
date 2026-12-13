@@ -21,7 +21,8 @@
 //	(cd azurerm && git sparse-checkout set website/docs/r internal/services)
 //	terraform providers schema -json | gzip > schema.json.gz   # in a stack pinning the same version
 //	az provider operation list -o json | gzip > ops.json.gz
-//	go run ./tools/genazure -src azurerm -schema schema.json.gz -ops ops.json.gz
+//	az provider list --query "[].{ns:namespace, types:resourceTypes[].{t:resourceType, v:apiVersions}}" -o json | gzip > api.json.gz
+//	go run ./tools/genazure -src azurerm -schema schema.json.gz -ops ops.json.gz -api api.json.gz
 package main
 
 import (
@@ -58,6 +59,14 @@ type Type struct {
 	Delete bool `json:"d,omitempty"`
 	// No says why the type isn't supported, or fails closed.
 	No string `json:"n,omitempty"`
+	// Sens says why granting this type's write on a whole resource group or
+	// parent is dangerous: asplanned then checks, before granting, that no
+	// resource of the type exists there that the plan doesn't name.
+	Sens string `json:"s,omitempty"`
+	// Code lists attributes that carry code the plan shows only as
+	// "(sensitive value)" (custom_data, extension blocks): planning them
+	// fails closed.
+	Code []string `json:"c,omitempty"`
 }
 
 // Table is the embedded data.
@@ -68,6 +77,9 @@ type Table struct {
 	// Joins lists, per ARM type (lower case), the actions that link
 	// something to a resource of that type.
 	Joins map[string][]string `json:"joins"`
+	// Versions is an ARM API version, per ARM type (lower case), for listing
+	// resources of the types a check needs.
+	Versions map[string]string `json:"versions"`
 }
 
 type attr struct {
@@ -89,11 +101,12 @@ func main() {
 	src := flag.String("src", "", "azurerm provider checkout (website/docs/r and internal/services)")
 	schemaFile := flag.String("schema", "", "provider schema JSON (gzip)")
 	opsFile := flag.String("ops", "", "az provider operation list output (gzip)")
+	apiFile := flag.String("api", "", "API versions: az provider list --query \"[].{ns:namespace, types:resourceTypes[].{t:resourceType, v:apiVersions}}\" (gzip)")
 	out := flag.String("out", "internal/azmap/azdata.json.gz", "output")
 	report := flag.String("report", "", "write a per-type report here (TSV)")
 	flag.Parse()
-	if *src == "" || *schemaFile == "" || *opsFile == "" {
-		log.Fatal("need -src, -schema and -ops")
+	if *src == "" || *schemaFile == "" || *opsFile == "" || *apiFile == "" {
+		log.Fatal("need -src, -schema, -ops and -api")
 	}
 
 	var schema struct {
@@ -157,6 +170,8 @@ func main() {
 		t.Types[name] = ty
 	}
 	refuseShared(t.Types)
+	markSensitive(t.Types, ps.ResourceSchemas)
+	t.Versions = versions(*apiFile, t.Types, t.Joins)
 	for _, name := range names {
 		ty := t.Types[name]
 		fmt.Fprintf(&rep, "%s\t%s\t%s\t%s\n", name, ty.ARM, ty.ID, ty.No)
@@ -339,18 +354,47 @@ var secretCalls = regexp.MustCompile(`\.(List\w*Keys?|List\w*Secrets?|List\w*Cre
 // dataPlane imports are SDKs for data-plane APIs (DataActions).
 var dataPlane = regexp.MustCompile(`"(github\.com/jackofallops/giovanni|github\.com/tombuildsstuff/giovanni|github\.com/tombuildsstuff/kermit|github\.com/hashicorp/go-azure-sdk/data-plane|[^"]*/dataplane[^"]*)`)
 
+// writesAllowed are the associations asplanned supports: each writes the
+// resource named in its ID, and was checked by hand. Others whose ID is
+// another resource's fail closed: guessing wrongly would grant write on a
+// whole resource (a storage account for an inventory policy).
+var writesAllowed = map[string]bool{
+	"azurerm_subnet_network_security_group_association": true,
+	"azurerm_subnet_route_table_association":            true,
+	"azurerm_subnet_nat_gateway_association":            true,
+}
+
+// overrides correct types whose documented ID doesn't say what they create.
+var overrides = map[string]Type{
+	// Documented with the storage account's ID; the provider PUTs
+	// <account>/inventoryPolicies/default.
+	"azurerm_storage_blob_inventory_policy": {ARM: "Microsoft.Storage/storageAccounts/inventoryPolicies", ID: "{storage_account_id}/inventoryPolicies/default"},
+}
+
 func derive(name string, b block, doc, file string, ops map[string]string) Type {
 	if accessNames.MatchString(name) {
 		return Type{No: "changes access control, keys, secrets, policy or subscription settings: not supported until asplanned can check them after the apply"}
 	}
-	id := importID(doc, name)
-	if id == "" {
-		return Type{No: "the provider documents no import ID, so asplanned can't tell its Azure resource type"}
+	var ty Type
+	if o, ok := overrides[name]; ok {
+		ty = o
+	} else {
+		id := importID(doc, name)
+		if id == "" {
+			return Type{No: "the provider documents no import ID, so asplanned can't tell its Azure resource type"}
+		}
+		var err error
+		if ty, err = template(id, b, file); err != nil {
+			return Type{No: err.Error()}
+		}
 	}
-	ty, err := template(id, b, file)
-	if err != nil {
-		return Type{No: err.Error()}
+	if ty.Writes && !writesAllowed[name] {
+		return Type{ARM: ty.ARM, No: "its ID is another resource's (" + ty.ARM + "), and asplanned only supports associations checked by hand"}
 	}
+	if err := consistent(ty); err != nil {
+		return Type{ARM: ty.ARM, No: err.Error()}
+	}
+	ty.Code = codeAttrs(b)
 	if ty.ARM == "Microsoft.Resources/subscriptions/resourceGroups" && name != "azurerm_resource_group" {
 		return Type{No: "its documented ID is a resource group's, so asplanned can't tell what it changes"}
 	}
@@ -856,4 +900,182 @@ func refuseShared(types map[string]Type) {
 			}
 		}
 	}
+}
+
+// consistent checks that an ID template names a resource of its ARM type:
+// the type segments it spells out are the ARM type's last ones, a parent
+// ID attribute isn't followed by another providers segment, and a fixed
+// name isn't just the type's name again.
+func consistent(ty Type) error {
+	if ty.Writes || ty.ARM == "Microsoft.Resources/subscriptions/resourceGroups" {
+		return nil
+	}
+	bad := fmt.Errorf("its ID template %s doesn't fit its Azure type %s", ty.ID, ty.ARM)
+	rest := ty.ID
+	if strings.HasPrefix(rest, "{") {
+		rest = rest[strings.IndexByte(rest, '}')+1:]
+		if strings.Contains(strings.ToLower(rest), "/providers/") {
+			return bad
+		}
+	} else {
+		i := strings.Index(rest, "/providers/")
+		if i < 0 {
+			return bad
+		}
+		rest = rest[i+len("/providers/"):]
+		rest = rest[strings.IndexByte(rest, '/'):] // drop the namespace
+	}
+	parts := strings.Split(strings.TrimPrefix(rest, "/"), "/")
+	if len(parts)%2 != 0 || len(parts) == 0 {
+		return bad
+	}
+	armKeys := strings.Split(ty.ARM, "/")[1:]
+	if len(parts)/2 > len(armKeys) {
+		return bad
+	}
+	armKeys = armKeys[len(armKeys)-len(parts)/2:]
+	for i := 0; i < len(parts); i += 2 {
+		if !strings.EqualFold(parts[i], armKeys[i/2]) {
+			return bad
+		}
+		if v := parts[i+1]; !strings.HasPrefix(v, "{") && strings.EqualFold(v, parts[i]) {
+			return bad
+		}
+	}
+	return nil
+}
+
+// codeAttrs lists attributes that carry code run on a machine, which the
+// plan hides as sensitive.
+func codeAttrs(b block) []string {
+	var out []string
+	for _, a := range []string{"custom_data", "user_data"} {
+		if _, ok := b.Attributes[a]; ok {
+			out = append(out, a)
+		}
+	}
+	for _, k := range []string{"extension", "extensions"} {
+		if _, ok := b.BlockTypes[k]; ok {
+			out = append(out, k)
+		}
+	}
+	return out
+}
+
+// codeChild matches child types that hold code their parent runs with its
+// identity: runbooks, pipelines, deployments, pools and so on.
+var codeChild = regexp.MustCompile(`(?i)/(runbooks|schedules|jobschedules|webhooks|sourcecontrols|hybridrunbookworkergroups|pipelines|triggers|dataflows|linkedservices|deployments|apps|pools|bigdatapools|sparkpools|computes|notebooks|functions|slots|config|jobs|workflows|tasks|taskruns|scripts|extensions|runcommands|containerapps|jobagents)$`)
+
+// codeTypes run code without an identity block in their schema.
+var codeTypes = regexp.MustCompile(`(?i)^(microsoft\.databricks/workspaces|microsoft\.hdinsight/clusters|microsoft\.web/sites|microsoft\.containerservice/managedclusters|microsoft\.containerinstance/containergroups|microsoft\.app/(containerapps|jobs)|microsoft\.batch/batchaccounts|microsoft\.compute/(virtualmachines|virtualmachinescalesets))$`)
+
+// netSecurity matches types that decide what network traffic is allowed or
+// where it goes.
+var netSecurity = regexp.MustCompile(`(?i)^microsoft\.(network|sql|dbforpostgresql|dbformysql|dbformariadb|cache|synapse|documentdb|servicebus|eventhub|cognitiveservices|search|web)/.*(networksecuritygroups|securityrules|firewallrules|firewallpolicies|rulecollectiongroups|rulecollections|azurefirewalls|virtualnetworks|subnets|routetables|routes|ipgroups|webapplicationfirewallpolicies|outboundfirewallrules|virtualnetworkrules|networkinterfaces|loadbalancers|inboundnatrules|applicationgateways|ipfirewallrules|networkrulesets|privateendpoints|privateendpointconnections|applicationgatewaywebapplicationfirewallpolicies|frontdoorwebapplicationfirewallpolicies)$`)
+
+// markSensitive sets Sens: types that run code or carry a managed identity
+// (or are code their parent runs with its identity), and types that are
+// network security settings.
+func markSensitive(types map[string]Type, schemas map[string]struct {
+	Block block `json:"block"`
+}) {
+	identity := map[string]bool{} // lower ARM type -> carries an identity
+	for n, t := range types {
+		if t.ARM == "" {
+			continue
+		}
+		if _, ok := schemas[n].Block.BlockTypes["identity"]; ok {
+			identity[strings.ToLower(t.ARM)] = true
+		}
+	}
+	for n, t := range types {
+		if t.No != "" || t.Writes {
+			continue
+		}
+		l := strings.ToLower(t.ARM)
+		switch {
+		case identity[l] || len(t.Code) > 0 || codeTypes.MatchString(l):
+			t.Sens = "it runs code or carries a managed identity"
+		case codeChild.MatchString(l) && ancestorIn(l, identity):
+			t.Sens = "it is code that its parent runs with the parent's managed identity"
+		case netSecurity.MatchString(l):
+			t.Sens = "it decides what network traffic is allowed or where it goes"
+		}
+		types[n] = t
+	}
+}
+
+func ancestorIn(t string, set map[string]bool) bool {
+	for {
+		i := strings.LastIndexByte(t, '/')
+		if i < 0 || strings.Count(t[:i], "/") < 1 {
+			return false
+		}
+		t = t[:i]
+		if set[t] {
+			return true
+		}
+	}
+}
+
+// versions picks an API version for each type a check lists (sensitive
+// types and link targets), and for each type above it: the newest stable one Azure offers (the newest preview if
+// none is stable), or the nearest parent type's.
+func versions(file string, types map[string]Type, joins map[string][]string) map[string]string {
+	var provs []struct {
+		NS    string `json:"ns"`
+		Types []struct {
+			T string   `json:"t"`
+			V []string `json:"v"`
+		} `json:"types"`
+	}
+	readGz(file, &provs)
+	avail := map[string]string{}
+	for _, p := range provs {
+		for _, t := range p.Types {
+			var best string
+			for _, v := range t.V {
+				if !strings.Contains(v, "preview") && v > best {
+					best = v
+				}
+			}
+			if best == "" {
+				for _, v := range t.V {
+					if v > best {
+						best = v
+					}
+				}
+			}
+			if best != "" {
+				avail[strings.ToLower(p.NS+"/"+t.T)] = best
+			}
+		}
+	}
+	if len(avail) < 1000 {
+		log.Fatalf("only %d resource types in %s", len(avail), file)
+	}
+	out := map[string]string{}
+	want := []string{}
+	for _, t := range types {
+		if t.Sens != "" {
+			want = append(want, strings.ToLower(t.ARM))
+		}
+	}
+	for j := range joins {
+		want = append(want, j)
+	}
+	for _, l := range want {
+		for k := l; strings.Count(k, "/") >= 1; k = k[:strings.LastIndexByte(k, '/')] {
+			v := ""
+			for p := k; strings.Count(p, "/") >= 1; p = p[:strings.LastIndexByte(p, '/')] {
+				if v = avail[p]; v != "" {
+					break
+				}
+			}
+			if v != "" {
+				out[k] = v
+			}
+		}
+	}
+	return out
 }

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"sort"
 	"strings"
 	"time"
@@ -86,9 +87,16 @@ func cmdExecAzure(args []string) error {
 	for _, k := range keys {
 		fmt.Fprintf(os.Stderr, "  %s\n      %s\n", k, strings.Join(scopes[k], "\n      "))
 	}
+	if len(res.Checks) > 0 {
+		fmt.Fprintln(os.Stderr, "  before granting, asplanned checks there is:")
+		for _, c := range res.Checks {
+			fmt.Fprintf(os.Stderr, "    %s\n", c)
+		}
+	}
 	if *dryRun {
 		return nil
 	}
+	warnGranterCache()
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
@@ -143,6 +151,9 @@ func cmdExecAzure(args []string) error {
 		return fmt.Errorf("the apply identity already has %d role assignments in the subscription; asplanned needs one with none (another run may be in progress):\n  %s", len(standing), strings.Join(standing, "\n  "))
 	}
 
+	if err := granter.Check(ctx, res.Checks); err != nil {
+		return fmt.Errorf("refusing to grant:\n%w", err)
+	}
 	opts := azsens.Options{Subscription: *sub, ApplyPrincipal: principal, ApplyClientID: *clientID, AllowPrivileged: *allowPrivileged}
 	chk, problems, err := azsens.Vet(ctx, granter, res, opts)
 	if err != nil {
@@ -238,9 +249,6 @@ func printAzureSensitive(res azmap.Result) {
 	for _, v := range res.Vaults {
 		fmt.Fprintf(os.Stderr, "  key vault %s: %d access policies set, %d removed by the plan; checked after the apply\n", v.ID, len(v.Allowed), len(v.Removable))
 	}
-	for _, ex := range res.Exclusive {
-		fmt.Fprintf(os.Stderr, "  %s: %s must have no other %s (checked before the run)\n", ex.Address, ex.Group, ex.Type)
-	}
 }
 
 func printAzureTiers(res azmap.Result) {
@@ -250,7 +258,43 @@ func printAzureTiers(res azmap.Result) {
 	}
 	sort.Strings(addrs)
 	for _, a := range addrs {
-		fmt.Fprintf(os.Stderr, "  %-15s %s\n", res.Tiers[a], a)
+		note := ""
+		if typ := azureType(a); !azmap.Tested(typ) {
+			note = "  (type not yet tested with real applies)"
+		}
+		fmt.Fprintf(os.Stderr, "  %-15s %s%s\n", res.Tiers[a], a, note)
+	}
+}
+
+// azureType is the resource type in an address such as
+// module.x.azurerm_subnet.s[0].
+func azureType(addr string) string {
+	parts := strings.Split(addr, ".")
+	for i := len(parts) - 2; i >= 0; i-- {
+		if strings.HasPrefix(parts[i], "azurerm_") {
+			return parts[i]
+		}
+	}
+	return ""
+}
+
+// warnGranterCache warns when the granter's Azure CLI login is on disk:
+// Terraform runs as the same OS user, so a provider could read it, although
+// asplanned points the Azure CLI elsewhere for the apply.
+func warnGranterCache() {
+	dir := os.Getenv("AZURE_CONFIG_DIR")
+	if dir == "" {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return
+		}
+		dir = filepath.Join(home, ".azure")
+	}
+	for _, f := range []string{"msal_token_cache.json", "msal_token_cache.bin", "accessTokens.json", "service_principal_entries.json"} {
+		if _, err := os.Stat(filepath.Join(dir, f)); err == nil {
+			fmt.Fprintf(os.Stderr, "asplanned: warning: the granter's Azure CLI login is in %s, readable by Terraform's providers as the same OS user; in CI, grant in a separate job or run the apply as another user (see the README)\n", dir)
+			return
+		}
 	}
 }
 

@@ -170,8 +170,8 @@ func TestKeyVaultCreate(t *testing.T) {
 	if g := grants(r); g != `[{"Scope":"`+rg+`","Actions":["Microsoft.KeyVault/vaults/write"]}]` {
 		t.Errorf("grants %s", g)
 	}
-	if len(r.Exclusive) != 1 || r.Exclusive[0].Group != rg || r.Exclusive[0].Type != "Microsoft.KeyVault/vaults" {
-		t.Errorf("exclusive %+v", r.Exclusive)
+	if len(r.Checks) != 1 || r.Checks[0].Scope != rg || r.Checks[0].Type != "Microsoft.KeyVault/vaults" {
+		t.Errorf("checks %+v", r.Checks)
 	}
 	if len(r.Vaults) != 1 || !r.Vaults[0].Created || len(r.Vaults[0].Allowed) != 1 {
 		t.Errorf("vaults %+v", r.Vaults)
@@ -255,8 +255,8 @@ func TestAccessPolicyResource(t *testing.T) {
 	if g := grants(r); g != `[{"Scope":"`+id+`","Actions":["Microsoft.KeyVault/vaults/accessPolicies/write"]}]` {
 		t.Errorf("grants %s", g)
 	}
-	if len(r.Vaults) != 1 || len(r.Vaults[0].Allowed) != 1 || len(r.Exclusive) != 0 {
-		t.Errorf("got %+v / %+v", r.Vaults, r.Exclusive)
+	if len(r.Vaults) != 1 || len(r.Vaults[0].Allowed) != 1 || len(r.Checks) != 0 {
+		t.Errorf("got %+v / %+v", r.Vaults, r.Checks)
 	}
 
 	// On a vault created in the same plan: the resource group, which must
@@ -270,8 +270,8 @@ func TestAccessPolicyResource(t *testing.T) {
 	if g := grants(r); strings.Contains(g, `"Scope":"`+id+`"`) {
 		t.Errorf("granted on a vault that doesn't exist yet: %s", g)
 	}
-	if len(r.Exclusive) != 2 {
-		t.Errorf("exclusive %+v", r.Exclusive)
+	if len(r.Checks) != 1 || r.Checks[0].Type != "Microsoft.KeyVault/vaults" || r.Checks[0].Allowed[strings.ToLower(id)] != true {
+		t.Errorf("checks %+v", r.Checks)
 	}
 
 	unk := rc("azurerm_key_vault_access_policy", "azurerm_key_vault_access_policy.p", []string{"create"}, nil, after)
@@ -306,8 +306,8 @@ func TestStorageAccountNeedsDataPlaneOff(t *testing.T) {
 	if g := grants(r); g != `[{"Scope":"`+rg+`","Actions":["Microsoft.Storage/storageAccounts/write"]}]` {
 		t.Errorf("grants %s", g)
 	}
-	if len(r.Exclusive) != 1 {
-		t.Errorf("exclusive %+v", r.Exclusive)
+	if len(r.Checks) != 1 || r.Checks[0].Type != "Microsoft.Storage/storageAccounts" {
+		t.Errorf("checks %+v", r.Checks)
 	}
 }
 

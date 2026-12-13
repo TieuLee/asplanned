@@ -155,18 +155,8 @@ func TestConditionKeepsPairsTogether(t *testing.T) {
 	}
 }
 
-func TestVetExclusiveAndVaultSelf(t *testing.T) {
+func TestVetVaultSelf(t *testing.T) {
 	f := defs()
-	f.get[rg+"/resources?"] = `{"value":[{"id":"` + rg + `/providers/Microsoft.KeyVault/vaults/old"}]}`
-	res := azmap.Result{Exclusive: []azmap.Exclusive{{Address: "azurerm_key_vault.v", Group: rg, Type: "Microsoft.KeyVault/vaults"}}}
-	if _, problems, _ := Vet(context.Background(), f, res, opts()); len(problems) != 1 || !strings.Contains(problems[0], "vaults/old") {
-		t.Errorf("got %v", problems)
-	}
-	delete(f.get, rg+"/resources?")
-	f.get[rg+"/resources?"] = `{"value":[]}`
-	if _, problems, _ := Vet(context.Background(), f, res, opts()); len(problems) != 0 {
-		t.Errorf("empty group: %v", problems)
-	}
 	v := azmap.Vault{ID: rg + "/providers/Microsoft.KeyVault/vaults/v", Allowed: map[string]azmap.AccessPolicy{}}
 	ap := azmap.AccessPolicy{TenantID: tenant, ObjectID: apply, Secrets: []string{"Get"}}
 	v.Allowed[ap.Key()] = ap

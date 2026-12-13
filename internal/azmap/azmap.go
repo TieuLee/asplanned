@@ -65,13 +65,55 @@ type Result struct {
 	Groups   []string        // resource group IDs the run touches (reads are granted there)
 	Tiers    map[string]Tier // address -> tier (the loosest of its operations)
 	Problems []Problem
+	// Checks must all pass, run by the granter, before anything is granted.
+	Checks []Check
 
 	// Sensitive types (sensitive.go): what asplanned must check with
 	// Azure before and after the run.
 	RoleAssignments []RoleAssignment
-	Exclusive       []Exclusive
 	Vaults          []Vault
 }
+
+// Check lists the resources of one type at a scope and passes only if
+// every one is in Allowed. A grant on a whole resource group or parent
+// covers existing resources of the type too; for types where that is
+// dangerous, and for deleting a resource group, asplanned only grants if
+// there are none the plan doesn't change.
+type Check struct {
+	Address string
+	Scope   string
+	Type    string // the ARM type listed, or "resources" for everything in a group
+	// Steps list resources: start at Scope, add each step's suffix to every
+	// ID found so far, and list.
+	Steps   []Step
+	Allowed map[string]bool // lower-case IDs
+	Reason  string
+}
+
+// Step is one level of listing.
+type Step struct{ Suffix, APIVersion string }
+
+func (c Check) String() string {
+	return fmt.Sprintf("%s: no %s at %s other than the plan's (%s)", c.Address, c.Type, c.Scope, c.Reason)
+}
+
+// tested are the types applied, changed and destroyed through asplanned in
+// a real subscription.
+var tested = map[string]bool{
+	"azurerm_resource_group": true, "azurerm_virtual_network": true, "azurerm_subnet": true,
+	"azurerm_network_security_group": true, "azurerm_network_security_rule": true,
+	"azurerm_route_table": true, "azurerm_route": true, "azurerm_application_security_group": true,
+	"azurerm_subnet_network_security_group_association": true, "azurerm_subnet_route_table_association": true,
+	"azurerm_user_assigned_identity": true, "azurerm_network_interface": true, "azurerm_availability_set": true,
+	"azurerm_proximity_placement_group": true, "azurerm_ip_group": true, "azurerm_local_network_gateway": true,
+	"azurerm_route_filter": true, "azurerm_shared_image_gallery": true, "azurerm_shared_image": true,
+	"azurerm_ssh_public_key": true,
+}
+
+// Tested reports whether a type has been tested with real applies. Other
+// supported types may need actions beyond write and delete, which fail
+// the apply (closed).
+func Tested(typ string) bool { return tested[typ] }
 
 // IsAzure reports whether a provider address is the azurerm provider.
 func IsAzure(providerName string) bool {
@@ -97,6 +139,12 @@ type azType struct {
 	Delete bool `json:"d"`
 	// No says why the type isn't supported.
 	No string `json:"n"`
+	// Sens says why a write on a whole group or parent is dangerous for this
+	// type: such a grant needs a Check first.
+	Sens string `json:"s"`
+	// Code lists attributes holding code the plan hides (custom_data,
+	// extension blocks): planning them fails closed.
+	Code []string `json:"c"`
 }
 
 //go:embed azdata.json.gz
@@ -107,6 +155,8 @@ var table struct {
 	Ops    string              `json:"ops"`
 	Types  map[string]azType   `json:"types"`
 	Joins  map[string][]string `json:"joins"`
+	// Versions: an API version per ARM type (lower case), for listing.
+	Versions map[string]string `json:"versions"`
 }
 
 func init() {
@@ -348,6 +398,27 @@ func Map(p *tfplan.Plan, t Target) Result {
 	}
 
 	created, byAddr := createdIDs(p, t)
+	changed := changedIDs(p, byAddr)
+	seenCheck := map[string]bool{}
+	// check asks the granter to confirm there is nothing of type typ at
+	// scope that the plan doesn't change.
+	check := func(addr string, scope armID, typ, reason string) {
+		k := strings.ToLower(scope.String() + " " + typ)
+		if seenCheck[k] {
+			return
+		}
+		seenCheck[k] = true
+		steps, err := listSteps(scope, typ)
+		if err != nil {
+			problem(addr, "%s", err)
+			return
+		}
+		res.Checks = append(res.Checks, Check{Address: addr, Scope: scope.String(), Type: typ, Steps: steps,
+			Allowed: changed[strings.ToLower(typ)], Reason: reason})
+	}
+	joinCheck := func(addr string, s armID, r armID) {
+		check(addr, s, r.Type(), "a "+r.Type()+" in this plan is new, so join is granted on all of them there")
+	}
 	// scopeFor is where a grant on id can go: id itself if it exists before
 	// the apply, otherwise the nearest thing above it that does.
 	scopeFor := func(a armID) (armID, Tier) {
@@ -389,13 +460,14 @@ func Map(p *tfplan.Plan, t Target) Result {
 				add(addr, s.String(), j...)
 				if tr != TierExact {
 					setTier(addr, TierGroup)
+					joinCheck(addr, s, a)
 				}
 			}
 		}
 	}
 
 	m := &mapper{p: p, t: t, res: &res, created: created, groups: groups, vaults: map[string]*Vault{},
-		add: add, problem: problem, setTier: setTier, scopeFor: scopeFor}
+		add: add, problem: problem, setTier: setTier, scopeFor: scopeFor, check: check}
 	// refs grants what a resource's links to other resources need.
 	m.refs = func(rc tfplan.ResourceChange, a armID) {
 		for _, ref := range refs(p, rc, byAddr) {
@@ -418,6 +490,7 @@ func Map(p *tfplan.Plan, t Target) Result {
 			add(rc.Address, s.String(), j...)
 			if tr != TierExact {
 				setTier(rc.Address, TierGroup)
+				joinCheck(rc.Address, s, r)
 			}
 		}
 	}
@@ -443,6 +516,10 @@ func Map(p *tfplan.Plan, t Target) Result {
 		}
 		if ty.ARM == groupType && rc.Type != "azurerm_resource_group" {
 			problem(rc.Address, "resource type %s has a resource group's ID, so asplanned can't tell what it changes", rc.Type)
+			continue
+		}
+		if a := hiddenCode(rc, ty); a != "" {
+			problem(rc.Address, "plans %s, code that runs on the machine but that the plan hides as sensitive; not supported yet", a)
 			continue
 		}
 		for _, op := range rc.Change.Ops() {
@@ -481,6 +558,9 @@ func Map(p *tfplan.Plan, t Target) Result {
 				}
 				add(rc.Address, s.String(), ty.ARM+"/write")
 				setTier(rc.Address, tr)
+				if ty.Sens != "" {
+					check(rc.Address, s, ty.ARM, "creating one grants write on every "+ty.ARM+" there, and "+ty.Sens)
+				}
 			case ty.Writes:
 				// An association writes the resource it names, even to
 				// remove itself: never delete it.
@@ -494,6 +574,13 @@ func Map(p *tfplan.Plan, t Target) Result {
 				if !ty.Delete {
 					problem(rc.Address, "Azure defines no %s/delete action", ty.ARM)
 					continue
+				}
+				if ty.ARM == groupType {
+					// Azure deletes everything in a group without checking
+					// permissions on each resource.
+					res.Checks = append(res.Checks, Check{Address: rc.Address, Scope: id, Type: "resources",
+						Steps: []Step{{"/resources", "2021-04-01"}}, Allowed: changed["delete"],
+						Reason: "deleting a resource group deletes everything in it"})
 				}
 				add(rc.Address, id, ty.ARM+"/delete")
 				setTier(rc.Address, TierExact)
@@ -523,6 +610,101 @@ func Map(p *tfplan.Plan, t Target) Result {
 	}
 	sort.Strings(res.Groups)
 	return res
+}
+
+// changedIDs lists, per lower-case ARM type, the lower-case IDs the plan
+// creates, changes or deletes; "delete" lists every ID it deletes.
+func changedIDs(p *tfplan.Plan, created map[string]string) map[string]map[string]bool {
+	out := map[string]map[string]bool{}
+	put := func(k, id string) {
+		if out[k] == nil {
+			out[k] = map[string]bool{}
+		}
+		out[k][strings.ToLower(id)] = true
+	}
+	for _, rc := range p.ResourceChanges {
+		if !rc.IsManaged() || !IsAzure(rc.ProviderName) {
+			continue
+		}
+		var ids []string
+		if id, ok := created[rc.Address]; ok {
+			ids = append(ids, id)
+		}
+		for _, op := range rc.Change.Ops() {
+			if op == tfplan.OpCreate {
+				continue
+			}
+			if id, ok := rc.Change.Before["id"].(string); ok && id != "" {
+				ids = append(ids, id)
+				if op == tfplan.OpDelete {
+					put("delete", id)
+				}
+			}
+		}
+		for _, id := range ids {
+			if a, ok := parseID(id); ok {
+				put(strings.ToLower(a.Type()), id)
+			}
+		}
+	}
+	return out
+}
+
+// listSteps works out how to list resources of type typ under scope.
+func listSteps(scope armID, typ string) ([]Step, error) {
+	keys := strings.Split(typ, "/")
+	if len(keys) < 2 {
+		return nil, fmt.Errorf("can't list %s", typ)
+	}
+	ns, keys := keys[0], keys[1:]
+	have := 0
+	if scope.ns != "" {
+		if !strings.EqualFold(scope.ns, ns) || len(scope.keys) >= len(keys) {
+			return nil, fmt.Errorf("can't list %s under %s", typ, scope)
+		}
+		for i, k := range scope.keys {
+			if !strings.EqualFold(k, keys[i]) {
+				return nil, fmt.Errorf("can't list %s under %s", typ, scope)
+			}
+		}
+		have = len(scope.keys)
+	}
+	var steps []Step
+	for i := have; i < len(keys); i++ {
+		t := strings.ToLower(ns + "/" + strings.Join(keys[:i+1], "/"))
+		v := table.Versions[t]
+		if v == "" {
+			return nil, fmt.Errorf("asplanned can't list %s to check what a grant at %s would cover", typ, scope)
+		}
+		suffix := "/" + keys[i]
+		if i == 0 {
+			suffix = "/providers/" + ns + suffix
+		}
+		steps = append(steps, Step{suffix, v})
+	}
+	return steps, nil
+}
+
+// hiddenCode names an attribute holding code that a change plans: set on
+// create, or changed on update.
+func hiddenCode(rc tfplan.ResourceChange, ty azType) string {
+	for _, a := range ty.Code {
+		after, before := rc.Change.After[a], rc.Change.Before[a]
+		if rc.Change.After == nil {
+			continue
+		}
+		if u, _ := rc.Change.AfterUnknown[a].(bool); u {
+			return a
+		}
+		empty := after == nil || after == "" || fmt.Sprint(after) == "[]"
+		if rc.Change.Before == nil && !empty {
+			return a
+		}
+		if rc.Change.Before != nil && fmt.Sprint(before) != fmt.Sprint(after) {
+			return a
+		}
+	}
+	return ""
 }
 
 // createdIDs works out the IDs of resources the plan creates (not
