@@ -83,3 +83,17 @@ func TestResolveRefusesConditionalBetweenResources(t *testing.T) {
 		t.Errorf("cond ? a : b must not resolve to one of them, got %q", v)
 	}
 }
+
+func TestPriorResources(t *testing.T) {
+	p, err := Parse(strings.NewReader(`{"format_version":"1.2","prior_state":{"values":{"root_module":{
+		"resources":[{"address":"data.aws_route53_zone.z","mode":"data","type":"aws_route53_zone","values":{"zone_id":"Z1","name":"example.com"}}],
+		"child_modules":[{"resources":[{"address":"module.m.data.aws_route53_zone.y","mode":"data","type":"aws_route53_zone","values":{"zone_id":"Z2"}}]}]}}}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	p.PriorResources(func(r StateResource) { got = append(got, r.Address) })
+	if len(got) != 2 || got[0] != "data.aws_route53_zone.z" || got[1] != "module.m.data.aws_route53_zone.y" {
+		t.Errorf("got %v", got)
+	}
+}

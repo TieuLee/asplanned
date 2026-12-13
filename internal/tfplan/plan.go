@@ -14,6 +14,7 @@ type Plan struct {
 	FormatVersion   string           `json:"format_version"`
 	ResourceChanges []ResourceChange `json:"resource_changes"`
 	Configuration   *Config          `json:"configuration"`
+	PriorState      *State           `json:"prior_state"`
 }
 
 // ResourceChange is one planned change to one resource instance.
