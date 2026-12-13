@@ -11,6 +11,7 @@ package azmap
 import (
 	"encoding/json"
 	"fmt"
+	"reflect"
 	"regexp"
 	"sort"
 	"strings"
@@ -539,7 +540,10 @@ func (m *mapper) keyVault(rc tfplan.ResourceChange) {
 	addr := rc.Address
 	for _, op := range rc.Change.Ops() {
 		if op != tfplan.OpDelete {
-			if anyUnknown(rc.Change.AfterUnknown["access_policy"]) {
+			// Unknown and not in the configuration: the provider leaves the
+			// vault's policies to azurerm_key_vault_access_policy, and the
+			// after-run check compares them with the plan.
+			if anyUnknown(rc.Change.AfterUnknown["access_policy"]) && configures(m.p, rc, "access_policy") {
 				m.problem(addr, "its access policies are not known until apply, so asplanned can't check who they give access to")
 				return
 			}
@@ -616,7 +620,7 @@ func (m *mapper) accessPolicy(rc tfplan.ResourceChange) {
 		if op == tfplan.OpDelete {
 			src = rc.Change.Before
 		} else if anyUnknown(rc.Change.AfterUnknown) {
-			for _, k := range []string{"key_vault_id", "tenant_id", "object_id", "application_id", "key_permissions", "secret_permissions", "certificate_permissions", "storage_permissions"} {
+			for _, k := range []string{"tenant_id", "object_id", "application_id", "key_permissions", "secret_permissions", "certificate_permissions", "storage_permissions"} {
 				if anyUnknown(rc.Change.AfterUnknown[k]) {
 					m.problem(addr, "%q is not known until apply, so asplanned can't check who the policy gives access to", k)
 					return
@@ -690,12 +694,18 @@ func (m *mapper) storageAccount(rc tfplan.ResourceChange) {
 					return
 				}
 			}
-			if l, _ := rc.Change.After["blob_properties"].([]any); len(l) > 0 || anyUnknown(rc.Change.AfterUnknown["blob_properties"]) {
-				writes = append(writes, storageType+"/blobServices/write")
+			// The provider writes the blob and file service settings only
+			// when the configuration sets them (create) or they change
+			// (update).
+			for attr, action := range map[string]string{"blob_properties": "/blobServices/write", "share_properties": "/fileServices/write"} {
+				if !configures(m.p, rc, attr) {
+					continue
+				}
+				if op == tfplan.OpCreate || anyUnknown(rc.Change.AfterUnknown[attr]) || !reflect.DeepEqual(rc.Change.Before[attr], rc.Change.After[attr]) {
+					writes = append(writes, storageType+action)
+				}
 			}
-			if l, _ := rc.Change.After["share_properties"].([]any); len(l) > 0 || anyUnknown(rc.Change.AfterUnknown["share_properties"]) {
-				writes = append(writes, storageType+"/fileServices/write")
-			}
+			sort.Strings(writes)
 		}
 		a, ok := m.createOrExact(rc, op, storageType, writes)
 		if !ok || op == tfplan.OpDelete {
@@ -771,6 +781,31 @@ func refsAttr(p *tfplan.Plan, rc tfplan.ResourceChange, attrs []string) bool {
 					if json.Unmarshal(raw, &v) == nil {
 						scan(v)
 					}
+				}
+			}
+		}
+		for name, mc := range mod.ModuleCalls {
+			walk(mc.Module, prefix+"module."+name+".")
+		}
+	}
+	walk(p.Configuration.RootModule, "")
+	return found
+}
+
+// configures reports whether rc's configuration sets an argument or block.
+// Without the configuration in the plan, it assumes it does.
+func configures(p *tfplan.Plan, rc tfplan.ResourceChange, arg string) bool {
+	if p.Configuration == nil {
+		return true
+	}
+	want := configKey(rc)
+	found := false
+	var walk func(mod tfplan.Module, prefix string)
+	walk = func(mod tfplan.Module, prefix string) {
+		for _, r := range mod.Resources {
+			if prefix+r.Address == want {
+				if _, ok := r.Expressions[arg]; ok {
+					found = true
 				}
 			}
 		}

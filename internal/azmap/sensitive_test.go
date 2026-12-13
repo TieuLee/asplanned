@@ -346,8 +346,13 @@ func TestStorageDataPlaneBlocksRefused(t *testing.T) {
 	}
 	c = storage([]string{"create"}, nil)
 	c.Change.After["blob_properties"] = []any{map[string]any{"versioning_enabled": true}}
-	r := Map(features(plan(t, c), noDataPlane), Target{sub})
-	if g := grants(r); !strings.Contains(g, "blobServices/write") {
+	p := features(plan(t, c), noDataPlane)
+	if g := grants(Map(p, Target{sub})); strings.Contains(g, "blobServices/write") {
+		t.Errorf("blob service write granted though the configuration doesn't set it: %s", g)
+	}
+	p.Configuration.RootModule.Resources = []tfplan.ConfigResource{{Address: "azurerm_storage_account.s",
+		Expressions: map[string]json.RawMessage{"blob_properties": json.RawMessage(`[{"versioning_enabled":{"constant_value":true}}]`)}}}
+	if g := grants(Map(p, Target{sub})); !strings.Contains(g, "blobServices/write") || strings.Contains(g, "fileServices") {
 		t.Errorf("grants %s", g)
 	}
 }
