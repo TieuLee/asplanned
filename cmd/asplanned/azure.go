@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"sort"
 	"strings"
 	"time"
@@ -16,6 +17,7 @@ import (
 
 	"github.com/geek0ps/asplanned/internal/azmap"
 	"github.com/geek0ps/asplanned/internal/azrun"
+	"github.com/geek0ps/asplanned/internal/azsens"
 	"github.com/geek0ps/asplanned/internal/runner"
 	"github.com/geek0ps/asplanned/internal/tfplan"
 )
@@ -34,6 +36,7 @@ func cmdExecAzure(args []string) error {
 	githubOIDC := fs.Bool("github-oidc", false, "sign in as the apply identity with a GitHub Actions OIDC token")
 	dryRun := fs.Bool("dry-run", false, "print the role assignments and stop")
 	wait := fs.Duration("wait", 10*time.Minute, "how long to wait for role assignments to take effect")
+	allowPrivileged := fs.Bool("allow-privileged-role-assignments", false, "let the plan assign roles that can grant or take over access (Owner, Contributor, User Access Administrator, RBAC Administrator, managed identity roles, roles with data actions or that allow Microsoft.Authorization writes, key reads, identity use, ...) or assign a role to a group")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -74,6 +77,7 @@ func cmdExecAzure(args []string) error {
 		return errors.New(b.String())
 	}
 	printAzureTiers(res)
+	printAzureSensitive(res)
 	scopes := azrun.Merge(res.Grants, res.Groups, *sub)
 	keys := make([]string, 0, len(scopes))
 	for k := range scopes {
@@ -83,9 +87,16 @@ func cmdExecAzure(args []string) error {
 	for _, k := range keys {
 		fmt.Fprintf(os.Stderr, "  %s\n      %s\n", k, strings.Join(scopes[k], "\n      "))
 	}
+	if len(res.Checks) > 0 {
+		fmt.Fprintln(os.Stderr, "  before granting, asplanned checks there is:")
+		for _, c := range res.Checks {
+			fmt.Fprintf(os.Stderr, "    %s\n", c)
+		}
+	}
 	if *dryRun {
 		return nil
 	}
+	warnGranterCache()
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
@@ -140,23 +151,59 @@ func cmdExecAzure(args []string) error {
 		return fmt.Errorf("the apply identity already has %d role assignments in the subscription; asplanned needs one with none (another run may be in progress):\n  %s", len(standing), strings.Join(standing, "\n  "))
 	}
 
-	runID := newRunID(fmt.Sprint(scopes))
-	fmt.Fprintf(os.Stderr, "asplanned: granting %d scopes to the apply identity\n", len(scopes))
-	grants, err := granter.Grant(ctx, runID, principal, scopes, time.Now().Add(*wait+12*time.Hour))
-	defer func() {
+	if err := granter.Check(ctx, res.Checks); err != nil {
+		return fmt.Errorf("refusing to grant:\n%w", err)
+	}
+	opts := azsens.Options{Subscription: *sub, ApplyPrincipal: principal, ApplyClientID: *clientID, AllowPrivileged: *allowPrivileged}
+	chk, problems, err := azsens.Vet(ctx, granter, res, opts)
+	if err != nil {
+		return err
+	}
+	if len(problems) > 0 {
+		return errors.New("can't apply this plan:\n  - " + strings.Join(problems, "\n  - "))
+	}
+	waitFor := map[string][]string{}
+	for k, v := range scopes {
+		waitFor[k] = v
+	}
+	for _, c := range chk.Conditionals {
+		fmt.Fprintf(os.Stderr, "  %s\n      %s\n      only if: %s\n", c.Scope, strings.Join(c.Actions, "\n      "), c.Condition)
+		waitFor[c.Scope] = append(waitFor[c.Scope], c.Actions...)
+	}
+
+	// Read access before anything is granted, so nothing done with the
+	// grants can be taken for how things were.
+	sensitive := len(chk.RoleAssignments) > 0 || len(chk.Accounts) > 0 || len(chk.Groups) > 0
+	var before *azsens.Snapshot
+	if sensitive {
+		if before, err = azsens.Take(ctx, granter, chk); err != nil {
+			return fmt.Errorf("reading access before the apply: %w", err)
+		}
+	}
+
+	runID := newRunID(fmt.Sprint(scopes, chk.Conditionals))
+	fmt.Fprintf(os.Stderr, "asplanned: granting %d scopes to the apply identity\n", len(waitFor))
+	grants, err := granter.Grant(ctx, runID, principal, scopes, chk.Conditionals, time.Now().Add(*wait+12*time.Hour))
+	revoked := false
+	revoke := func() {
+		if revoked {
+			return
+		}
+		revoked = true
 		// Fresh context: clean up even after Ctrl-C.
 		if rerr := granter.Revoke(context.Background(), grants); rerr != nil {
 			fmt.Fprintf(os.Stderr, "asplanned: removing role assignments: %v\n", rerr)
 		} else {
 			fmt.Fprintf(os.Stderr, "asplanned: removed %d role assignments and %d roles\n", len(grants.Assignments), len(grants.Roles))
 		}
-	}()
+	}
+	defer revoke()
 	if err != nil {
 		return err
 	}
 	fmt.Fprintln(os.Stderr, "asplanned: waiting for the role assignments to take effect")
 	start := time.Now()
-	if err := azrun.WaitEffective(ctx, azrun.New(applyCred), scopes, *wait); err != nil {
+	if err := azrun.WaitEffective(ctx, azrun.New(applyCred), waitFor, *wait); err != nil {
 		return err
 	}
 	fmt.Fprintf(os.Stderr, "asplanned: in effect after %s; running %q as the apply identity\n", time.Since(start).Round(time.Second), strings.Join(cmdArgs, " "))
@@ -166,7 +213,62 @@ func cmdExecAzure(args []string) error {
 		"ARM_SUBSCRIPTION_ID="+*sub,
 		"ARM_RESOURCE_PROVIDER_REGISTRATIONS=none",
 	)
-	return runner.Run(cmdArgs, "", nil, childEnv...)
+	runErr := runner.Run(cmdArgs, "", nil, childEnv...)
+
+	// Check, as the granter, that the run changed no access the plan
+	// didn't contain. First take the grants away and wait until Azure no
+	// longer honours them, so nothing left running as the apply identity
+	// can change anything after the check. Fresh context: check even
+	// after Ctrl-C.
+	var findings []string
+	revoke()
+	if err := azrun.WaitGone(context.Background(), azrun.New(applyCred), waitFor, *wait); err != nil {
+		findings = append(findings, "the apply identity may still hold the run's permissions: "+err.Error())
+	}
+	if sensitive {
+		after, err := azsens.Take(context.Background(), granter, chk)
+		if err != nil {
+			findings = append(findings, "couldn't read access after the apply: "+err.Error())
+		} else {
+			findings = azsens.Verify(before, after, chk, grants.Assignments, opts)
+		}
+	}
+	if now, err := granter.Standing(context.Background(), *sub, principal); err != nil {
+		findings = append(findings, "couldn't list the apply identity's role assignments: "+err.Error())
+	} else {
+		ours := map[string]bool{}
+		for _, id := range grants.Assignments {
+			ours[strings.ToLower(id)] = true
+		}
+		for _, id := range now {
+			if !ours[strings.ToLower(id)] {
+				findings = append(findings, "the apply identity has a role assignment asplanned didn't make: "+id)
+			}
+		}
+	}
+	if len(findings) > 0 {
+		msg := "ACCESS CHANGED OUTSIDE THE PLAN; review and undo these now:\n  - " + strings.Join(findings, "\n  - ")
+		fmt.Fprintln(os.Stderr, "asplanned: "+msg)
+		return errors.Join(runErr, errors.New(msg))
+	}
+	return runErr
+}
+
+func printAzureSensitive(res azmap.Result) {
+	for _, ra := range res.RoleAssignments {
+		role := ra.RoleDefinition
+		if role == "" {
+			role = fmt.Sprintf("%q (looked up before the run)", ra.RoleName)
+		}
+		fmt.Fprintf(os.Stderr, "  role assignment %s: %s role %s for principal %s at %s\n", ra.Address, ra.Op, role, ra.Principal, ra.Scope)
+	}
+	for _, g := range res.Grants {
+		for _, a := range g.Actions {
+			if a == azmap.AssignIdentity {
+				fmt.Fprintf(os.Stderr, "  managed identity %s: any resource this run can write could be made to run as it\n", g.Scope)
+			}
+		}
+	}
 }
 
 func printAzureTiers(res azmap.Result) {
@@ -176,7 +278,43 @@ func printAzureTiers(res azmap.Result) {
 	}
 	sort.Strings(addrs)
 	for _, a := range addrs {
-		fmt.Fprintf(os.Stderr, "  %-15s %s\n", res.Tiers[a], a)
+		note := ""
+		if typ := azureType(a); !azmap.Tested(typ) {
+			note = "  (type not yet tested with real applies)"
+		}
+		fmt.Fprintf(os.Stderr, "  %-15s %s%s\n", res.Tiers[a], a, note)
+	}
+}
+
+// azureType is the resource type in an address such as
+// module.x.azurerm_subnet.s[0].
+func azureType(addr string) string {
+	parts := strings.Split(addr, ".")
+	for i := len(parts) - 2; i >= 0; i-- {
+		if strings.HasPrefix(parts[i], "azurerm_") {
+			return parts[i]
+		}
+	}
+	return ""
+}
+
+// warnGranterCache warns when the granter's Azure CLI login is on disk:
+// Terraform runs as the same OS user, so a provider could read it, although
+// asplanned points the Azure CLI elsewhere for the apply.
+func warnGranterCache() {
+	dir := os.Getenv("AZURE_CONFIG_DIR")
+	if dir == "" {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return
+		}
+		dir = filepath.Join(home, ".azure")
+	}
+	for _, f := range []string{"msal_token_cache.json", "msal_token_cache.bin", "accessTokens.json", "service_principal_entries.json"} {
+		if _, err := os.Stat(filepath.Join(dir, f)); err == nil {
+			fmt.Fprintf(os.Stderr, "asplanned: warning: the granter's Azure CLI login is in %s, readable by Terraform's providers as the same OS user; in CI, grant in a separate job or run the apply as another user (see the README)\n", dir)
+			return
+		}
 	}
 }
 

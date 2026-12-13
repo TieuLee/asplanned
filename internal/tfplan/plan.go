@@ -101,18 +101,28 @@ func (rc ResourceChange) Value(op Op, key string) (string, bool) {
 
 // Config is the configuration section of the plan JSON.
 type Config struct {
-	RootModule Module `json:"root_module"`
+	RootModule     Module                    `json:"root_module"`
+	ProviderConfig map[string]ProviderConfig `json:"provider_config"`
+}
+
+// ProviderConfig is one provider block in the configuration.
+type ProviderConfig struct {
+	Name        string                     `json:"name"`
+	FullName    string                     `json:"full_name"`
+	Expressions map[string]json.RawMessage `json:"expressions"`
 }
 
 // Module is one module's configuration.
 type Module struct {
-	Resources   []ConfigResource      `json:"resources"`
-	ModuleCalls map[string]ModuleCall `json:"module_calls"`
+	Resources   []ConfigResource           `json:"resources"`
+	ModuleCalls map[string]ModuleCall      `json:"module_calls"`
+	Outputs     map[string]json.RawMessage `json:"outputs"`
 }
 
 // ModuleCall is a call to a child module.
 type ModuleCall struct {
-	Module Module `json:"module"`
+	Module      Module                     `json:"module"`
+	Expressions map[string]json.RawMessage `json:"expressions"`
 }
 
 // ConfigResource is a resource block in the configuration.
