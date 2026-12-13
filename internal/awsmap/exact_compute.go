@@ -26,7 +26,7 @@ func init() {
 					}
 					cluster = v
 				}
-				n, err := c.needSafe("name")
+				n, err := c.need("name")
 				if err != nil {
 					return nil, err
 				}
@@ -95,7 +95,7 @@ func ecsCluster(c ctx, key string) (string, error) {
 		_, err := c.need(key)
 		return "", err
 	}
-	if _, err := safe(key, v); err != nil {
+	if err := policySafe(key, v); err != nil {
 		return "", err
 	}
 	if strings.HasPrefix(v, "arn:") {

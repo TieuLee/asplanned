@@ -52,7 +52,7 @@ func init() {
 				if err != nil {
 					return nil, err
 				}
-				q, err := c.needSafe("qualifier")
+				q, err := c.need("qualifier")
 				if err != nil {
 					return nil, err
 				}
@@ -77,7 +77,7 @@ func init() {
 					a, err := c.arnOf("arn", "lambda")
 					return []string{a}, err
 				}
-				name, err := c.needSafe("layer_name")
+				name, err := c.need("layer_name")
 				if err != nil {
 					return nil, err
 				}
@@ -105,7 +105,7 @@ func init() {
 // ARN, or, if qualifierKey is set, the qualified ARN.
 func lambdaFn(key, qualifierKey string) func(ctx) ([]string, error) {
 	return func(c ctx) ([]string, error) {
-		fn, err := c.needSafe(key)
+		fn, err := c.need(key)
 		if err != nil {
 			return nil, err
 		}
@@ -123,7 +123,7 @@ func lambdaFn(key, qualifierKey string) func(ctx) ([]string, error) {
 		// With a qualifier, only the alias or version is allowed.
 		if qualifierKey != "" {
 			if q := c.optional(qualifierKey, ""); q != "" {
-				if _, err := safe(qualifierKey, q); err != nil {
+				if err := policySafe(qualifierKey, q); err != nil {
 					return nil, err
 				}
 				return []string{fn + ":" + q}, nil
@@ -141,7 +141,7 @@ func functionURLGrant(c ctx) ([]Grant, error) {
 	act := map[tfplan.Op]string{tfplan.OpCreate: "lambda:CreateFunctionUrlConfig", tfplan.OpUpdate: "lambda:UpdateFunctionUrlConfig", tfplan.OpDelete: "lambda:DeleteFunctionUrlConfig"}[c.op]
 	g := Grant{Actions: []string{act}, Resources: fns}
 	if c.op != tfplan.OpDelete {
-		auth, err := c.needSafe("authorization_type")
+		auth, err := c.need("authorization_type")
 		if err != nil {
 			return nil, err
 		}
@@ -159,16 +159,16 @@ func layerFromS3(c ctx) ([]Grant, error) {
 	if v, set := c.rc.Change.After["s3_bucket"]; (!set || v == nil || v == "") && c.rc.Change.AfterUnknown["s3_bucket"] != true {
 		return nil, nil
 	}
-	b, err := c.needSafe("s3_bucket")
+	b, err := c.need("s3_bucket")
 	if err != nil {
 		return nil, err
 	}
-	k, err := c.needSafe("s3_key")
+	k, err := c.needRaw("s3_key") // keys may contain * and ?: escaped below
 	if err != nil {
 		return nil, err
 	}
 	return []Grant{{
 		Actions:   []string{"s3:GetObject", "s3:GetObjectVersion"},
-		Resources: []string{fmt.Sprintf("arn:%s:s3:::%s/%s", c.t.Partition, b, strings.TrimPrefix(k, "/"))},
+		Resources: []string{fmt.Sprintf("arn:%s:s3:::%s/%s", c.t.Partition, b, escapeIAM.Replace(strings.TrimPrefix(k, "/")))},
 	}}, nil
 }

@@ -64,7 +64,7 @@ func secretARN(key string) func(ctx) ([]string, error) {
 			_, err := c.need(key)
 			return nil, err
 		}
-		if _, err := safe(key, v); err != nil {
+		if err := policySafe(key, v); err != nil {
 			return nil, err
 		}
 		if strings.HasPrefix(v, "arn:") {

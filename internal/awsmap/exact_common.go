@@ -48,52 +48,17 @@ func registerARNs(bs map[string]func(tfplan.ResourceChange, Target) (string, boo
 // (terraform-plugin-sdk helper/id.UniqueIDSuffixLength).
 const uniqueSuffixLen = 26
 
-// safe rejects values that would act as wildcards or policy variables inside
-// an ARN or a condition, so a planned name like "*" can't widen a grant.
-func safe(key, v string) (string, error) {
-	if strings.ContainsAny(v, "*?") || strings.Contains(v, "${") {
-		return "", fmt.Errorf("%q is %q, which contains a wildcard or policy variable, so asplanned won't put it in a policy", key, v)
-	}
-	return v, nil
-}
-
-// safeARNs wraps an ARN builder written before safe existed, refusing any
-// ARN with a wildcard or policy variable in it.
-func safeARNs(f func(ctx) ([]string, error)) func(ctx) ([]string, error) {
-	return func(c ctx) ([]string, error) {
-		arns, err := f(c)
-		if err != nil {
-			return nil, err
-		}
-		for _, a := range arns {
-			if strings.ContainsAny(a, "*?") || strings.Contains(a, "${") {
-				return nil, fmt.Errorf("the plan's values make the ARN %q, which contains a wildcard or policy variable, so asplanned won't put it in a policy", a)
-			}
-		}
-		return arns, nil
-	}
-}
-
-// needSafe is need plus safe.
-func (c ctx) needSafe(key string) (string, error) {
-	v, err := c.need(key)
-	if err != nil {
-		return "", err
-	}
-	return safe(key, v)
-}
-
 // nameOrPrefix returns the resource's name. When it's created with a name
 // prefix, the name isn't known until apply, so it returns the prefix followed
 // by one ? for each character Terraform adds: only names Terraform could
 // generate from that prefix match.
 func (c ctx) nameOrPrefix(nameKey, prefixKey string) (string, error) {
 	if v, ok := c.p.Resolve(c.rc, c.op, nameKey, c.derive); ok {
-		return safe(nameKey, v)
+		return v, policySafe(nameKey, v)
 	}
 	if c.op == tfplan.OpCreate && prefixKey != "" && c.rc.Change.AfterUnknown[prefixKey] != true {
 		if p, ok := c.rc.Value(c.op, prefixKey); ok {
-			if _, err := safe(prefixKey, p); err != nil {
+			if err := policySafe(prefixKey, p); err != nil {
 				return "", err
 			}
 			return p + strings.Repeat("?", uniqueSuffixLen), nil
@@ -118,7 +83,7 @@ func regionalName(service, part, nameKey, prefixKey string) func(ctx) ([]string,
 // arnOf resolves key to an ARN of the given service in the run's partition,
 // rejecting anything else, such as a name or another service's ARN.
 func (c ctx) arnOf(key, service string) (string, error) {
-	v, err := c.needSafe(key)
+	v, err := c.need(key)
 	if err != nil {
 		return "", err
 	}
@@ -379,7 +344,7 @@ func passRoleNestedIfSet(block, key, service string) func(ctx) ([]Grant, error) 
 		if !ok {
 			return nil, fmt.Errorf("%s.%s is not known until apply, so asplanned can't scope it; set it to a fixed value, or apply the resources it depends on first", block, key)
 		}
-		if _, err := safe(block+"."+key, role); err != nil {
+		if err := policySafe(block+"."+key, role); err != nil {
 			return nil, err
 		}
 		if !strings.HasPrefix(role, "arn:"+c.t.Partition+":iam::") || !strings.Contains(role, ":role/") {
@@ -393,7 +358,8 @@ func passRoleNestedIfSet(block, key, service string) func(ctx) ([]Grant, error) 
 	}
 }
 
-// passRoleSafe is passRoleIfSet that also refuses wildcard role ARNs.
+// passRoleSafe is passRoleIfSet that also needs an IAM role ARN, and skips a
+// role the configuration doesn't set.
 func passRoleSafe(key, service string) func(ctx) ([]Grant, error) {
 	inner := passRoleIfSet(key, service)
 	return func(c ctx) ([]Grant, error) {
@@ -410,9 +376,6 @@ func passRoleSafe(key, service string) func(ctx) ([]Grant, error) {
 		}
 		for _, g := range gs {
 			for _, r := range g.Resources {
-				if _, err := safe(key, r); err != nil {
-					return nil, err
-				}
 				if !strings.HasPrefix(r, "arn:"+c.t.Partition+":iam::") || !strings.Contains(r, ":role/") {
 					return nil, fmt.Errorf("%q is %q, which isn't an IAM role ARN", key, r)
 				}
@@ -434,7 +397,7 @@ func kmsIfSet(key, service string) func(ctx) ([]Grant, error) {
 		if v, set := c.rc.Change.After[key]; (!set || v == nil || v == "") && c.rc.Change.AfterUnknown[key] != true {
 			return nil, nil
 		}
-		k, err := c.needSafe(key)
+		k, err := c.need(key)
 		if err != nil {
 			return nil, err
 		}

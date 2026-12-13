@@ -83,7 +83,7 @@ func init() {
 
 func lowerName(service, part string) func(ctx) ([]string, error) {
 	return func(c ctx) ([]string, error) {
-		n, err := c.needSafe("name")
+		n, err := c.need("name")
 		if err != nil {
 			return nil, err
 		}

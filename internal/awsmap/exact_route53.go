@@ -25,7 +25,7 @@ func init() {
 }
 
 func route53RecordGrant(c ctx) ([]Grant, error) {
-	zone, err := c.needSafe("zone_id")
+	zone, err := c.need("zone_id")
 	if err != nil {
 		return nil, err
 	}
@@ -33,7 +33,7 @@ func route53RecordGrant(c ctx) ([]Grant, error) {
 	if zone == "" || strings.ContainsAny(zone, "/:") {
 		return nil, fmt.Errorf("zone_id %q isn't a hosted zone id", zone)
 	}
-	typ, err := c.needSafe("type")
+	typ, err := c.need("type")
 	if err != nil {
 		return nil, err
 	}
@@ -42,9 +42,9 @@ func route53RecordGrant(c ctx) ([]Grant, error) {
 		// Known for records that already exist.
 		names = []string{route53Norm(fqdn)}
 	} else {
-		// Not needSafe: wildcard records are valid, and route53Norm escapes
+		// needRaw: wildcard records are valid, and route53Norm escapes
 		// * and ? so they can't act as wildcards in the condition.
-		name, err := c.need("name")
+		name, err := c.needRaw("name")
 		if err != nil {
 			return nil, err
 		}
@@ -73,7 +73,7 @@ func route53RecordGrant(c ctx) ([]Grant, error) {
 			}
 		}
 		if old, ok := c.rc.Value(tfplan.OpDelete, "type"); ok && old != typ {
-			if _, err := safe("type", old); err != nil {
+			if err := policySafe("type", old); err != nil {
 				return nil, err
 			}
 			return []Grant{route53Grant(c, zone, names, []string{typ, old})}, nil

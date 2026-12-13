@@ -18,11 +18,11 @@ func init() {
 				if c.op == tfplan.OpUpdate {
 					return nil, nil // every change replaces it
 				}
-				g, err := c.needSafe("log_group_name")
+				g, err := c.need("log_group_name")
 				if err != nil {
 					return nil, err
 				}
-				n, err := c.needSafe("name")
+				n, err := c.need("name")
 				if err != nil {
 					return nil, err
 				}
@@ -38,14 +38,14 @@ func init() {
 			update: []string{"logs:PutSubscriptionFilter"},
 			delete: []string{"logs:DeleteSubscriptionFilter"},
 			arns: func(c ctx) ([]string, error) {
-				g, err := c.needSafe("log_group_name")
+				g, err := c.need("log_group_name")
 				if err != nil {
 					return nil, err
 				}
 				base := fmt.Sprintf("arn:%s:logs:%s:%s:log-group:%s", c.t.Partition, c.t.Region, c.t.Account, g)
 				arns := []string{base, base + ":*"}
 				if c.op != tfplan.OpDelete {
-					d, err := c.needSafe("destination_arn")
+					d, err := c.need("destination_arn")
 					if err != nil {
 						return nil, err
 					}
@@ -63,7 +63,7 @@ func init() {
 			update: []string{"cloudwatch:PutDashboard"},
 			delete: []string{"cloudwatch:DeleteDashboards"},
 			arns: func(c ctx) ([]string, error) {
-				n, err := c.needSafe("dashboard_name")
+				n, err := c.need("dashboard_name")
 				if err != nil {
 					return nil, err
 				}
@@ -85,7 +85,7 @@ func init() {
 			update: []string{"events:UpdateArchive"},
 			delete: []string{"events:DeleteArchive"},
 			arns: func(c ctx) ([]string, error) {
-				n, err := c.needSafe("name")
+				n, err := c.need("name")
 				if err != nil {
 					return nil, err
 				}
@@ -113,7 +113,7 @@ func init() {
 				if c.op != tfplan.OpDelete {
 					return nil, nil
 				}
-				n, err := c.needSafe("name")
+				n, err := c.need("name")
 				if err != nil {
 					return nil, err
 				}
@@ -130,7 +130,7 @@ func init() {
 				// group_name is computed: unset, it's "default".
 				group := "default"
 				if _, ok := c.rc.Value(c.op, "group_name"); ok || c.configured("group_name") {
-					g, err := c.needSafe("group_name")
+					g, err := c.need("group_name")
 					if err != nil {
 						return nil, err
 					}

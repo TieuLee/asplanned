@@ -9,7 +9,7 @@ import (
 
 // SNS subscriptions and SQS redrive policies.
 func init() {
-	queue := safeARNs(mappers["aws_sqs_queue_policy"].arns)
+	queue := mappers["aws_sqs_queue_policy"].arns
 	register(map[string]mapper{
 		// Subscribing is limited to the planned protocol and endpoint with
 		// SNS's condition keys, so the provider can't send the topic's
@@ -50,12 +50,12 @@ func subscriptionGrants(c ctx) ([]Grant, error) {
 		// SNS can only limit this to the topic, not one subscription.
 		return []Grant{{Actions: []string{"sns:SetSubscriptionAttributes"}, Resources: []string{topic}}}, nil
 	}
-	protocol, err := c.needSafe("protocol")
+	protocol, err := c.need("protocol")
 	if err != nil {
 		return nil, err
 	}
 	// StringEquals has no wildcards, so only policy variables are refused.
-	endpoint, err := c.need("endpoint")
+	endpoint, err := c.needRaw("endpoint")
 	if err != nil {
 		return nil, err
 	}
