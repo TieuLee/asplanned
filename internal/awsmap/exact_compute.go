@@ -11,32 +11,23 @@ import (
 // groups.
 func init() {
 	register(map[string]mapper{
-		// A service's ARN has its cluster's name and its own. Deleting a
-		// service first scales it to zero.
+		// A service's ARN has its cluster's name and its own. Starting
+		// tasks needs no iam:PassRole for their roles, so Create and
+		// UpdateService are also limited to the planned task definition
+		// (and execute-command setting): otherwise the session could run
+		// the service with any task definition, and its role, in the
+		// account. Deleting a service first scales it to zero.
 		"aws_ecs_service": {
 			create: []string{"ecs:CreateService", "ecs:TagResource"},
 			update: []string{"ecs:UpdateService", "ecs:TagResource", "ecs:UntagResource"},
 			delete: []string{"ecs:UpdateService", "ecs:DeleteService"},
-			arns: func(c ctx) ([]string, error) {
-				cluster := "default"
-				if _, ok := c.rc.Value(c.op, "cluster"); ok || c.configured("cluster") {
-					v, err := ecsCluster(c, "cluster")
-					if err != nil {
-						return nil, err
-					}
-					cluster = v
-				}
-				n, err := c.need("name")
-				if err != nil {
-					return nil, err
-				}
-				return []string{fmt.Sprintf("arn:%s:ecs:%s:%s:service/%s/%s", c.t.Partition, c.t.Region, c.t.Account, cluster, n)}, nil
-			},
-			// iam_role is only for classic load balancers, and modules often
-			// set it to a value that's null (and so unknown in the plan).
-			// Only a known role is passed: an unknown one is left out, so
-			// CreateService fails rather than the plan being refused.
-			extra: extras(func(c ctx) ([]Grant, error) {
+			arns:   func(c ctx) ([]string, error) { return nil, nil }, // all grants come from extra
+			extra: extras(ecsServiceGrants, func(c ctx) ([]Grant, error) {
+				// iam_role is only for classic load balancers, and modules
+				// often set it to a value that's null (and so unknown in
+				// the plan). Only a known role is passed: an unknown one is
+				// left out, so CreateService fails rather than the plan
+				// being refused.
 				if _, ok := c.p.Resolve(c.rc, c.op, "iam_role", c.derive); !ok {
 					return nil, nil
 				}
@@ -109,4 +100,105 @@ func ecsCluster(c ctx, key string) (string, error) {
 		return "", fmt.Errorf("%q isn't an ECS cluster name", key)
 	}
 	return v, nil
+}
+
+func ecsServiceARN(c ctx) (string, error) {
+	cluster := "default"
+	if _, ok := c.rc.Value(c.op, "cluster"); ok || c.configured("cluster") {
+		v, err := ecsCluster(c, "cluster")
+		if err != nil {
+			return "", err
+		}
+		cluster = v
+	}
+	n, err := c.need("name")
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("arn:%s:ecs:%s:%s:service/%s/%s", c.t.Partition, c.t.Region, c.t.Account, cluster, n), nil
+}
+
+func ecsServiceGrants(c ctx) ([]Grant, error) {
+	svc, err := ecsServiceARN(c)
+	if err != nil {
+		return nil, err
+	}
+	td, err := ecsTaskDefinition(c)
+	if err != nil {
+		return nil, err
+	}
+	// IfExists: scaling to zero before a delete, or changing only the
+	// count, sends no task definition.
+	cond := map[string]map[string][]string{"ArnLikeIfExists": {"ecs:task-definition": {td}}}
+	if c.op != tfplan.OpDelete {
+		exec := "false"
+		if v, _ := c.rc.Change.After["enable_execute_command"].(bool); v {
+			exec = "true"
+		}
+		cond["StringEqualsIfExists"] = map[string][]string{"ecs:enable-execute-command": {exec}}
+	}
+	var gs []Grant
+	switch c.op {
+	case tfplan.OpCreate:
+		gs = []Grant{
+			{Actions: []string{"ecs:CreateService"}, Resources: []string{svc}, Condition: cond},
+			{Actions: []string{"ecs:TagResource"}, Resources: []string{svc}},
+		}
+	case tfplan.OpUpdate:
+		gs = []Grant{
+			{Actions: []string{"ecs:UpdateService"}, Resources: []string{svc}, Condition: cond},
+			{Actions: []string{"ecs:TagResource", "ecs:UntagResource"}, Resources: []string{svc}},
+		}
+	case tfplan.OpDelete:
+		gs = []Grant{
+			{Actions: []string{"ecs:UpdateService"}, Resources: []string{svc}, Condition: cond},
+			{Actions: []string{"ecs:DeleteService"}, Resources: []string{svc}},
+		}
+	}
+	return gs, nil
+}
+
+// ecsTaskDefinition returns the task definition ARN a service runs, or
+// FAMILY:* when it's registered in the same plan (its revision is chosen
+// by AWS) or given without a revision (the latest).
+func ecsTaskDefinition(c ctx) (string, error) {
+	family := ""
+	derive := func(m tfplan.ResourceChange, attr string) (string, bool) {
+		if m.Type == "aws_ecs_task_definition" {
+			switch attr {
+			case "arn", "id", "arn_without_revision", "family":
+				if f, ok := m.Value(tfplan.OpCreate, "family"); ok {
+					family = f
+					return f, true
+				}
+				return "", false
+			}
+		}
+		return c.derive(m, attr)
+	}
+	v, ok := c.p.Resolve(c.rc, c.op, "task_definition", derive)
+	if !ok {
+		_, err := c.need("task_definition")
+		return "", err
+	}
+	if err := policySafe("task_definition", v); err != nil {
+		return "", err
+	}
+	base := fmt.Sprintf("arn:%s:ecs:%s:%s:task-definition/", c.t.Partition, c.t.Region, c.t.Account)
+	if family != "" {
+		return base + family + ":*", nil
+	}
+	if strings.HasPrefix(v, "arn:") {
+		if !strings.HasPrefix(v, base) {
+			return "", fmt.Errorf("task_definition %q isn't a task definition in this account and region", v)
+		}
+		v = strings.TrimPrefix(v, base)
+	}
+	if v == "" || strings.Contains(v, "/") {
+		return "", fmt.Errorf("task_definition %q isn't a task definition", v)
+	}
+	if !strings.Contains(v, ":") {
+		v += ":*" // the latest revision
+	}
+	return base + v, nil
 }

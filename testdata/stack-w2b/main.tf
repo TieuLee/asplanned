@@ -147,10 +147,11 @@ resource "aws_ecs_task_definition" "t" {
   }])
 }
 resource "aws_ecs_service" "s" {
-  name            = "${local.p}-svc"
-  cluster         = aws_ecs_cluster.c.id
-  task_definition = aws_ecs_task_definition.t.arn
-  launch_type     = "EC2"
-  desired_count   = 0
-  tags            = { gen = tostring(local.g) }
+  name                   = "${local.p}-svc"
+  cluster                = aws_ecs_cluster.c.id
+  task_definition        = aws_ecs_task_definition.t.arn
+  launch_type            = "EC2"
+  desired_count          = 0
+  enable_execute_command = false
+  tags                   = { gen = tostring(local.g) }
 }
