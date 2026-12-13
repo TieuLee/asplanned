@@ -205,11 +205,16 @@ func ExpectSensitive(p *tfplan.Plan, t Target) Sensitive {
 				}
 				s.Aliases = append(s.Aliases, a)
 			case "aws_cloudtrail":
-				s.Audit = append(s.Audit, AuditExpect{Kind: "trail", Address: rc.Address, Name: str("name"), Want: known(rc, op, map[string]string{
-					"s3_bucket_name": "", "s3_key_prefix": "", "kms_key_id": "", "cloud_watch_logs_group_arn": "",
+				want := known(rc, op, map[string]string{
+					"s3_key_prefix": "", "kms_key_id": "", "cloud_watch_logs_group_arn": "",
 					"cloud_watch_logs_role_arn": "", "sns_topic_name": "", "is_multi_region_trail": "false",
 					"include_global_service_events": "true", "enable_log_file_validation": "false", "enable_logging": "true",
-				})})
+				})
+				want["s3_bucket_name"] = str("s3_bucket_name") // Map refuses the trail if this isn't known
+				if rc.Change.AfterUnknown["event_selector"] != true && rc.Change.AfterUnknown["advanced_event_selector"] != true {
+					want["management_events"] = fmt.Sprint(managementEvents(rc.Change.After))
+				}
+				s.Audit = append(s.Audit, AuditExpect{Kind: "trail", Address: rc.Address, Name: str("name"), Want: want})
 			case "aws_guardduty_detector":
 				id, _ := rc.Value(op, "id")
 				s.Audit = append(s.Audit, AuditExpect{Kind: "detector", Address: rc.Address, Name: id, Want: known(rc, op, map[string]string{
@@ -220,9 +225,11 @@ func ExpectSensitive(p *tfplan.Plan, t Target) Sensitive {
 			case "aws_config_configuration_recorder_status":
 				s.Audit = append(s.Audit, AuditExpect{Kind: "recorder", Address: rc.Address, Name: str("name"), Want: known(rc, op, map[string]string{"is_enabled": "false"})})
 			case "aws_config_delivery_channel":
-				s.Audit = append(s.Audit, AuditExpect{Kind: "channel", Address: rc.Address, Name: str("name"), Want: known(rc, op, map[string]string{
-					"s3_bucket_name": "", "s3_key_prefix": "", "s3_kms_key_arn": "", "sns_topic_arn": "",
-				})})
+				want := known(rc, op, map[string]string{"s3_key_prefix": "", "s3_kms_key_arn": "", "sns_topic_arn": ""})
+				if b, err := c.need("s3_bucket_name"); err == nil {
+					want["s3_bucket_name"] = b
+				}
+				s.Audit = append(s.Audit, AuditExpect{Kind: "channel", Address: rc.Address, Name: str("name"), Want: want})
 			}
 		}
 	}

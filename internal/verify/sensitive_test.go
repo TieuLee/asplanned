@@ -2,6 +2,7 @@ package verify
 
 import (
 	"context"
+	"net/url"
 	"strings"
 	"testing"
 
@@ -72,7 +73,7 @@ func (f *fakeIAM) GetUserPolicy(_ context.Context, in *iam.GetUserPolicyInput, _
 	if !ok {
 		return nil, &iamtypes.NoSuchEntityException{}
 	}
-	return &iam.GetUserPolicyOutput{PolicyDocument: aws.String(d)}, nil
+	return &iam.GetUserPolicyOutput{PolicyDocument: aws.String(url.QueryEscape(d))}, nil // IAM URL-encodes
 }
 func (f *fakeIAM) ListAccessKeys(_ context.Context, in *iam.ListAccessKeysInput, _ ...func(*iam.Options)) (*iam.ListAccessKeysOutput, error) {
 	var out []iamtypes.AccessKeyMetadata
@@ -148,8 +149,9 @@ func runCheck(t *testing.T, c Clients, e awsmap.Sensitive, before *Snapshot) Rep
 }
 
 func TestUsersMatchingPlanPass(t *testing.T) {
-	f := &fakeIAM{users: map[string]*fakeUser{}, groups: map[string][]string{"devs": {"alice"}}}
+	f := &fakeIAM{users: map[string]*fakeUser{"bob": {inline: map[string]string{"keep": userDoc}}}, groups: map[string][]string{"devs": {"alice"}}}
 	e := usersExpect()
+	e.Users["bob"] = &awsmap.UserExpect{Name: "bob", InlineNames: []string{}, Attached: []string{}, Groups: []string{}}
 	snap, err := Before(context.Background(), Clients{IAM: f}, e)
 	if err != nil {
 		t.Fatal(err)
@@ -205,7 +207,8 @@ func TestUnplannedOIDCProviderIsCaught(t *testing.T) {
 
 type fakeKMS struct {
 	KMSAPI
-	keys map[string]*fakeKey
+	keys    map[string]*fakeKey
+	aliases map[string]string // alias name -> key ID
 }
 
 type fakeKey struct {
@@ -224,7 +227,7 @@ func (f *fakeKMS) ListKeys(context.Context, *kms.ListKeysInput, ...func(*kms.Opt
 func (f *fakeKMS) DescribeKey(_ context.Context, in *kms.DescribeKeyInput, _ ...func(*kms.Options)) (*kms.DescribeKeyOutput, error) {
 	id := *in.KeyId
 	if strings.HasPrefix(id, "alias/") {
-		id = f.keys[id].policy // alias -> key ID
+		id = f.aliases[id]
 	}
 	k := f.keys[id]
 	m := kmstypes.KeyManagerTypeCustomer
@@ -255,7 +258,7 @@ func TestKMSCheck(t *testing.T) {
 		f := &fakeKMS{keys: map[string]*fakeKey{
 			"old":  {tags: map[string]string{"team": "x"}, policy: def},
 			"awsk": {aws: true},
-		}}
+		}, aliases: map[string]string{}}
 		snap, err := Before(context.Background(), Clients{KMS: f}, e)
 		if err != nil {
 			t.Fatal(err)
@@ -265,7 +268,7 @@ func TestKMSCheck(t *testing.T) {
 
 	f, snap := setup()
 	f.keys["new1"] = &fakeKey{tags: map[string]string{"app": "demo"}, policy: def}
-	f.keys["alias/demo"] = &fakeKey{policy: "new1"}
+	f.aliases["alias/demo"] = "new1"
 	if r := runCheck(t, Clients{KMS: f}, e, snap); len(r.Mismatches) > 0 || r.Checked != 2 {
 		t.Fatalf("matching plan: %v (checked %d)", r.Mismatches, r.Checked)
 	}
@@ -274,9 +277,11 @@ func TestKMSCheck(t *testing.T) {
 	f.keys["new1"] = &fakeKey{tags: map[string]string{"app": "demo"}, policy: evil} // wrong policy
 	f.keys["new2"] = &fakeKey{tags: map[string]string{"app": "demo"}, policy: def}  // an extra key
 	f.keys["old"].tags = map[string]string{"team": "x", "app": "demo"}              // tags copied
-	f.keys["alias/demo"] = &fakeKey{policy: "old"}                                  // alias to an old key
+	f.aliases["alias/demo"] = "old"                                                 // alias to an old key
 	r := runCheck(t, Clients{KMS: f}, e, snap)
-	for _, want := range []string{"key policy", "2 KMS keys", "tags changed", "isn't the key"} {
+	f.keys["old"].policy = evil // existing key's policy rewritten
+	r = runCheck(t, Clients{KMS: f}, e, snap)
+	for _, want := range []string{"key policy", "2 KMS keys", "tags changed", "isn't the key", "key policy changed"} {
 		found := false
 		for _, m := range r.Mismatches {
 			found = found || strings.Contains(m, want)
@@ -291,6 +296,11 @@ type fakeTrail struct {
 	CloudTrailAPI
 	bucket  string
 	logging bool
+	noMgmt  bool
+}
+
+func (f fakeTrail) GetEventSelectors(context.Context, *cloudtrail.GetEventSelectorsInput, ...func(*cloudtrail.Options)) (*cloudtrail.GetEventSelectorsOutput, error) {
+	return &cloudtrail.GetEventSelectorsOutput{EventSelectors: []cttypes.EventSelector{{IncludeManagementEvents: aws.Bool(!f.noMgmt), ReadWriteType: cttypes.ReadWriteTypeAll}}}, nil
 }
 
 func (f fakeTrail) GetTrail(context.Context, *cloudtrail.GetTrailInput, ...func(*cloudtrail.Options)) (*cloudtrail.GetTrailOutput, error) {
@@ -302,12 +312,26 @@ func (f fakeTrail) GetTrailStatus(context.Context, *cloudtrail.GetTrailStatusInp
 
 func TestTrailCheck(t *testing.T) {
 	e := awsmap.Sensitive{Audit: []awsmap.AuditExpect{{Kind: "trail", Address: "aws_cloudtrail.t", Name: "main",
-		Want: map[string]string{"s3_bucket_name": "logs", "enable_logging": "true", "is_multi_region_trail": "true"}}}}
+		Want: map[string]string{"s3_bucket_name": "logs", "enable_logging": "true", "is_multi_region_trail": "true", "management_events": "true"}}}}
 	if r := runCheck(t, Clients{CloudTrail: fakeTrail{bucket: "logs", logging: true}}, e, &Snapshot{}); len(r.Mismatches) > 0 {
 		t.Errorf("matching: %v", r.Mismatches)
 	}
-	r := runCheck(t, Clients{CloudTrail: fakeTrail{bucket: "attacker-bucket", logging: false}}, e, &Snapshot{})
-	if len(r.Mismatches) != 2 {
+	r := runCheck(t, Clients{CloudTrail: fakeTrail{bucket: "attacker-bucket", logging: false, noMgmt: true}}, e, &Snapshot{})
+	if len(r.Mismatches) != 3 {
 		t.Errorf("want 2 mismatches, got %v", r.Mismatches)
+	}
+}
+
+func TestExistingInlinePolicyRewriteIsCaught(t *testing.T) {
+	f := &fakeIAM{users: map[string]*fakeUser{"bob": {inline: map[string]string{"keep": userDoc}}}, groups: map[string][]string{}}
+	e := awsmap.Sensitive{Users: map[string]*awsmap.UserExpect{"bob": {Name: "bob", InlineNames: []string{"new"}, Attached: []string{}, Groups: []string{}}}}
+	snap, err := Before(context.Background(), Clients{IAM: f}, e)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.users["bob"].inline = map[string]string{"keep": strings.Replace(userDoc, "s3:ListBucket", "*", 1), "new": userDoc}
+	r := runCheck(t, Clients{IAM: f}, e, snap)
+	if len(r.Mismatches) != 1 || !strings.Contains(r.Mismatches[0], `"keep" changed`) {
+		t.Errorf("got %v", r.Mismatches)
 	}
 }

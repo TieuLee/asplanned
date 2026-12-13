@@ -3,6 +3,7 @@ package verify
 import (
 	"context"
 	"fmt"
+	"net/url"
 	"strings"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -30,6 +31,16 @@ func userAccess(ctx context.Context, c SensitiveIAM, name string) (*entity, erro
 		e.inline = append(e.inline, out.PolicyNames...)
 		if marker = out.Marker; !out.IsTruncated {
 			break
+		}
+	}
+	e.docs = map[string]string{}
+	for _, p := range e.inline {
+		out, err := c.GetUserPolicy(ctx, &iam.GetUserPolicyInput{UserName: n, PolicyName: aws.String(p)})
+		if err != nil && !notFound(err) {
+			return nil, err
+		}
+		if err == nil {
+			e.docs[p] = aws.ToString(out.PolicyDocument)
 		}
 	}
 	for marker = nil; ; {
@@ -89,6 +100,16 @@ func groupAccess(ctx context.Context, c SensitiveIAM, name string) (*entity, err
 			break
 		}
 	}
+	e.docs = map[string]string{}
+	for _, p := range e.inline {
+		out, err := c.GetGroupPolicy(ctx, &iam.GetGroupPolicyInput{GroupName: n, PolicyName: aws.String(p)})
+		if err != nil && !notFound(err) {
+			return nil, err
+		}
+		if err == nil {
+			e.docs[p] = aws.ToString(out.PolicyDocument)
+		}
+	}
 	for marker = nil; ; {
 		out, err := c.ListAttachedGroupPolicies(ctx, &iam.ListAttachedGroupPoliciesInput{GroupName: n, Marker: marker})
 		if err != nil {
@@ -128,6 +149,7 @@ func checkUsers(ctx context.Context, c Clients, e awsmap.Sensitive, before *Snap
 		for _, p := range extra(got.attached, union(base.attached, want.Attached)) {
 			r.mismatch("user %s has policy %s attached, which isn't in the plan", name, p)
 		}
+		sameDocs(r, "user "+name, base.docs, got.docs, want.InlineNames)
 		for _, g := range extra(got.groups, union(base.groups, want.Groups)) {
 			r.mismatch("user %s is in group %s, which isn't in the plan", name, g)
 		}
@@ -152,6 +174,26 @@ func checkUsers(ctx context.Context, c Clients, e awsmap.Sensitive, before *Snap
 		r.Checked++
 	}
 	return nil
+}
+
+// sameDocs: inline policies the plan doesn't write must be unchanged.
+func sameDocs(r *Report, who string, before, after map[string]string, planned []string) {
+	skip := map[string]bool{}
+	for _, p := range planned {
+		skip[p] = true
+	}
+	for _, p := range sortedNames(before) {
+		if skip[p] {
+			continue
+		}
+		old := before[p]
+		if dec, err := url.QueryUnescape(old); err == nil {
+			old = dec // IAM returns documents URL-encoded
+		}
+		if a, ok := after[p]; ok && !samePolicy(old, a) {
+			r.mismatch("%s: inline policy %q changed during the apply, which isn't in the plan; check it now", who, p)
+		}
+	}
 }
 
 // checkNoCredentials: the plan never creates credentials (asplanned doesn't
@@ -228,6 +270,7 @@ func checkGroups(ctx context.Context, c Clients, e awsmap.Sensitive, before *Sna
 		for _, p := range extra(got.attached, union(base.attached, want.Attached)) {
 			r.mismatch("group %s has policy %s attached, which isn't in the plan", name, p)
 		}
+		sameDocs(r, "group "+name, base.docs, got.docs, want.InlineNames)
 		if old == nil && want.RequireBoundary != "" {
 			for _, u := range got.members {
 				out, err := c.IAM.GetUser(ctx, &iam.GetUserInput{UserName: aws.String(u)})
@@ -313,6 +356,9 @@ func checkOIDC(ctx context.Context, c Clients, e awsmap.Sensitive, before *Snaps
 	// An EKS cluster's provider: its URL must be the cluster's issuer.
 	for _, o := range fromEKS {
 		out, err := c.EKS.DescribeCluster(ctx, &eks.DescribeClusterInput{Name: aws.String(o.EKSCluster)})
+		if apiCode(err) == "ResourceNotFoundException" {
+			continue // no cluster: no provider for it is expected
+		}
 		if err != nil {
 			return fmt.Errorf("reading EKS cluster %s: %w", o.EKSCluster, err)
 		}

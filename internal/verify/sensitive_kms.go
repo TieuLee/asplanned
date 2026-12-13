@@ -22,15 +22,6 @@ func createsKeys(e awsmap.Sensitive) bool {
 	return false
 }
 
-func createsTaggedKeys(e awsmap.Sensitive) bool {
-	for _, k := range e.Keys {
-		if k.Created && len(k.Tags) > 0 {
-			return true
-		}
-	}
-	return false
-}
-
 func keyIDs(ctx context.Context, c KMSAPI) (map[string]bool, error) {
 	ids := map[string]bool{}
 	var marker *string
@@ -70,31 +61,40 @@ func keyTags(ctx context.Context, c KMSAPI, id string) (map[string]string, bool,
 	}
 }
 
-// customerKeyTags records the tags of every customer managed key this account
-// can read. Tagging a new key needs kms:TagResource on every key, so the
-// check makes sure no other key got the plan's tags.
-func customerKeyTags(ctx context.Context, c KMSAPI, ids map[string]bool) (map[string]map[string]string, error) {
-	out := map[string]map[string]string{}
+// customerKeys records the tags and key policies of every customer managed
+// key this account can read. Creating a key needs kms:TagResource on every
+// key and PutKeyPolicy on keys with its tags, so the check makes sure no
+// other key's tags or policy changed.
+func customerKeys(ctx context.Context, c KMSAPI, ids map[string]bool) (map[string]map[string]string, map[string]string, error) {
+	out, pols := map[string]map[string]string{}, map[string]string{}
 	for _, id := range sortedNames(ids) {
 		d, err := c.DescribeKey(ctx, &kms.DescribeKeyInput{KeyId: aws.String(id)})
 		if accessDenied(err) {
 			continue
 		}
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
-		if d.KeyMetadata.KeyManager != kmstypes.KeyManagerTypeCustomer {
+		if d.KeyMetadata.KeyManager != kmstypes.KeyManagerTypeCustomer || d.KeyMetadata.KeyState == kmstypes.KeyStatePendingDeletion {
 			continue
 		}
 		t, ok, err := keyTags(ctx, c, id)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
-		if ok {
-			out[id] = t
+		if !ok {
+			continue
+		}
+		out[id] = t
+		p, err := c.GetKeyPolicy(ctx, &kms.GetKeyPolicyInput{KeyId: aws.String(id), PolicyName: aws.String("default")})
+		if err != nil && !accessDenied(err) {
+			return nil, nil, err
+		}
+		if err == nil {
+			pols[id] = aws.ToString(p.Policy)
 		}
 	}
-	return out, nil
+	return out, pols, nil
 }
 
 // DefaultKeyPolicy is the key policy KMS gives a key created without one.
@@ -160,7 +160,7 @@ func checkKeys(ctx context.Context, c Clients, e awsmap.Sensitive, before *Snaps
 			}
 			if len(cands) == 0 {
 				// The session can only create keys with a planned set of tags.
-				r.Unchecked = append(r.Unchecked, fmt.Sprintf("KMS key %s was created during the apply, but not with this plan's tags, so not by this apply", arn))
+				r.mismatch("KMS key %s was created during the apply with tags %v, which match no key in the plan; check it now", arn, tags)
 				continue
 			}
 			got, err := c.KMS.GetKeyPolicy(ctx, &kms.GetKeyPolicyInput{KeyId: aws.String(id), PolicyName: aws.String("default")})
@@ -203,14 +203,25 @@ func checkKeys(ctx context.Context, c Clients, e awsmap.Sensitive, before *Snaps
 				r.mismatch("%d KMS keys with tags %s were created during the apply; the plan creates %d; delete the extra ones now", seen[set], set, planned)
 			}
 		}
-		// No existing key may have gained the plan's tags.
+		// No existing key may have gained the plan's tags or a new policy.
 		for _, id := range sortedNames(before.tags) {
+			if updatedHere(e, id) {
+				continue
+			}
 			t, ok, err := keyTags(ctx, c.KMS, id)
 			if err != nil {
 				return err
 			}
-			if ok && !maps.Equal(t, before.tags[id]) && !updatedHere(e, id) {
+			if ok && !maps.Equal(t, before.tags[id]) {
 				r.mismatch("KMS key %s had its tags changed during the apply (before %v, after %v), which isn't in the plan", id, before.tags[id], t)
+			}
+			old, had := before.policy[id]
+			if !had {
+				continue
+			}
+			p, err := c.KMS.GetKeyPolicy(ctx, &kms.GetKeyPolicyInput{KeyId: aws.String(id), PolicyName: aws.String("default")})
+			if err != nil || !samePolicy(old, aws.ToString(p.Policy)) {
+				r.mismatch("KMS key %s had its key policy changed during the apply, which isn't in the plan; check it now", id)
 			}
 		}
 	}

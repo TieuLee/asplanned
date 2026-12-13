@@ -50,7 +50,7 @@ func checkAudit(ctx context.Context, c Clients, e awsmap.Sensitive, _ *Snapshot,
 			if !ok {
 				continue // not something this check reads
 			}
-			if w := a.Want[k]; !sameSetting(k, w, g) {
+			if w := a.Want[k]; !sameSetting(k, w, g, e.Account) {
 				r.mismatch("%s: %s is %q in AWS, plan says %q", a.Address, k, g, w)
 			}
 		}
@@ -60,7 +60,7 @@ func checkAudit(ctx context.Context, c Clients, e awsmap.Sensitive, _ *Snapshot,
 }
 
 // sameSetting allows the forms AWS and Terraform write differently.
-func sameSetting(key, plan, aws string) bool {
+func sameSetting(key, plan, aws, account string) bool {
 	if plan == aws {
 		return true
 	}
@@ -68,8 +68,13 @@ func sameSetting(key, plan, aws string) bool {
 	case "cloud_watch_logs_group_arn":
 		return strings.TrimSuffix(plan, ":*") == strings.TrimSuffix(aws, ":*")
 	case "sns_topic_name":
-		// The plan may give a name or an ARN; AWS returns the ARN.
-		return strings.HasSuffix(aws, ":"+plan)
+		// The plan may give a name or an ARN; AWS returns the ARN. A name
+		// must be a topic in this account and Region (the trail's).
+		parts := strings.Split(aws, ":")
+		return !strings.Contains(plan, ":") && len(parts) == 6 && parts[5] == plan && parts[4] == account
+	case "kms_key_id":
+		// The plan may give a key ID or ARN; AWS returns the key ARN.
+		return !strings.Contains(plan, ":") && strings.HasSuffix(aws, ":key/"+plan)
 	}
 	return false
 }
@@ -87,7 +92,12 @@ func trailSettings(ctx context.Context, c CloudTrailAPI, name string) (map[strin
 	if err != nil {
 		return nil, err
 	}
+	sel, err := c.GetEventSelectors(ctx, &cloudtrail.GetEventSelectorsInput{TrailName: aws.String(name)})
+	if err != nil {
+		return nil, err
+	}
 	return map[string]string{
+		"management_events":             fmt.Sprint(logsManagementEvents(sel)),
 		"s3_bucket_name":                aws.ToString(t.S3BucketName),
 		"s3_key_prefix":                 aws.ToString(t.S3KeyPrefix),
 		"kms_key_id":                    aws.ToString(t.KmsKeyId),
@@ -167,4 +177,34 @@ func channelSettings(ctx context.Context, c ConfigAPI, name string) (map[string]
 		"s3_kms_key_arn": aws.ToString(d.S3KmsKeyArn),
 		"sns_topic_arn":  aws.ToString(d.SnsTopicARN),
 	}, nil
+}
+
+// logsManagementEvents reports whether a trail's selectors log management
+// events (reads and writes): with advanced selectors one must select the
+// Management category without limiting readOnly; with basic ones, one must
+// include them for All.
+func logsManagementEvents(o *cloudtrail.GetEventSelectorsOutput) bool {
+	if len(o.AdvancedEventSelectors) > 0 {
+		for _, s := range o.AdvancedEventSelectors {
+			mgmt, limited := false, false
+			for _, f := range s.FieldSelectors {
+				switch aws.ToString(f.Field) {
+				case "eventCategory":
+					mgmt = len(f.Equals) == 1 && f.Equals[0] == "Management"
+				case "readOnly", "eventSource":
+					limited = true
+				}
+			}
+			if mgmt && !limited {
+				return true
+			}
+		}
+		return false
+	}
+	for _, s := range o.EventSelectors {
+		if aws.ToBool(s.IncludeManagementEvents) && s.ReadWriteType == "All" && len(s.ExcludeManagementEventSources) == 0 {
+			return true
+		}
+	}
+	return false
 }

@@ -284,3 +284,66 @@ func sortedKeys(m map[string]string) []string {
 	sort.Strings(out)
 	return out
 }
+
+// configured reports whether the configuration sets key on this resource.
+// Optional, computed attributes the configuration leaves out show as unknown
+// in the plan, though the provider sends nothing for them. If the resource
+// can't be found in the configuration, it assumes key is set.
+func configured(p *tfplan.Plan, rc tfplan.ResourceChange, key string) bool {
+	if p.Configuration == nil {
+		return true
+	}
+	want := configKeyOf(rc)
+	found, set := false, false
+	var walk func(m tfplan.Module, prefix string)
+	walk = func(m tfplan.Module, prefix string) {
+		for _, r := range m.Resources {
+			if prefix+r.Address == want {
+				found = true
+				_, set = r.Expressions[key]
+			}
+		}
+		for n, mc := range m.ModuleCalls {
+			walk(mc.Module, prefix+"module."+n+".")
+		}
+	}
+	walk(p.Configuration.RootModule, "")
+	return !found || set
+}
+
+// tagChangeGrants allows exactly the tag changes an update makes: tagging
+// with the added or changed tags, and untagging the removed keys. Tags can
+// give access through tag-based (ABAC) policies, so they aren't left open.
+func (c ctx) tagChangeGrants(tagAct, untagAct string, arns []string) ([]Grant, error) {
+	if c.op != tfplan.OpUpdate {
+		return nil, nil
+	}
+	after, ok := knownTags(c.rc, c.op)
+	if !ok {
+		return nil, fmt.Errorf("the tags must be known at plan time")
+	}
+	before, _ := knownTags(c.rc, tfplan.OpDelete)
+	set := map[string][]string{}
+	var setKeys, removed []string
+	for _, k := range sortedKeys(after) {
+		if v, had := before[k]; !had || v != after[k] {
+			set["aws:RequestTag/"+k] = []string{after[k]}
+			setKeys = append(setKeys, k)
+		}
+	}
+	for _, k := range sortedKeys(before) {
+		if _, kept := after[k]; !kept {
+			removed = append(removed, k)
+		}
+	}
+	var gs []Grant
+	if len(setKeys) > 0 {
+		gs = append(gs, Grant{Actions: []string{tagAct}, Resources: arns, Condition: map[string]map[string][]string{
+			"StringEquals": set, "ForAllValues:StringEquals": {"aws:TagKeys": setKeys}}})
+	}
+	if len(removed) > 0 {
+		gs = append(gs, Grant{Actions: []string{untagAct}, Resources: arns, Condition: map[string]map[string][]string{
+			"ForAllValues:StringEquals": {"aws:TagKeys": removed}}})
+	}
+	return gs, nil
+}

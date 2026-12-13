@@ -20,7 +20,7 @@ locals {
 }
 
 resource "aws_iam_openid_connect_provider" "test" {
-  url            = "https://${local.p}.example.com"
+  url            = "https://token.actions.githubusercontent.com"
   client_id_list = ["sts.amazonaws.com"]
 }
 
@@ -72,4 +72,28 @@ resource "aws_kms_key" "k" {
 resource "aws_kms_alias" "a" {
   name          = "alias/${local.p}"
   target_key_id = aws_kms_key.k.key_id
+}
+
+# The account's first trail with management events only is free.
+resource "aws_s3_bucket" "logs" {
+  bucket        = "${local.p}-trail-${data.aws_caller_identity.me.account_id}"
+  force_destroy = true
+}
+
+resource "aws_s3_bucket_policy" "logs" {
+  bucket = aws_s3_bucket.logs.id
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      { Sid = "Acl", Effect = "Allow", Principal = { Service = "cloudtrail.amazonaws.com" }, Action = "s3:GetBucketAcl", Resource = aws_s3_bucket.logs.arn },
+      { Sid = "Write", Effect = "Allow", Principal = { Service = "cloudtrail.amazonaws.com" }, Action = "s3:PutObject", Resource = "${aws_s3_bucket.logs.arn}/AWSLogs/${data.aws_caller_identity.me.account_id}/*", Condition = { StringEquals = { "s3:x-amz-acl" = "bucket-owner-full-control" } } },
+    ]
+  })
+}
+
+resource "aws_cloudtrail" "t" {
+  name                          = "${local.p}-trail"
+  s3_bucket_name                = aws_s3_bucket.logs.id
+  include_global_service_events = false
+  depends_on                    = [aws_s3_bucket_policy.logs]
 }

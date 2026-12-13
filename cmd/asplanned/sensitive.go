@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -88,14 +89,19 @@ func (s *sensitiveCheck) finish(ctx context.Context) error {
 		return nil
 	}
 	r, err := verify.Sensitive(ctx, s.c, s.e, s.snap)
-	if err != nil {
-		return fmt.Errorf("post-apply check of IAM users, KMS keys and audit logging couldn't finish: %w", err)
-	}
 	for _, u := range r.Unchecked {
 		fmt.Fprintf(os.Stderr, "asplanned: warning: couldn't check %s\n", u)
 	}
+	var errs []error
 	if len(r.Mismatches) > 0 {
-		return fmt.Errorf("post-apply check: AWS doesn't match the plan. The provider may have added access or changed logging. Check CloudTrail and fix these now:\n  - %s", strings.Join(r.Mismatches, "\n  - "))
+		errs = append(errs, fmt.Errorf("post-apply check: AWS doesn't match the plan. The provider may have added access or changed logging. Check CloudTrail and fix these now:\n  - %s", strings.Join(r.Mismatches, "\n  - ")))
+	}
+	if err != nil {
+		// Mismatches found before the error are still reported above.
+		errs = append(errs, fmt.Errorf("post-apply check of IAM users, KMS keys and audit logging couldn't finish, so treat the apply as unchecked: %w", err))
+	}
+	if len(errs) > 0 {
+		return errors.Join(errs...)
 	}
 	fmt.Fprintf(os.Stderr, "asplanned: post-apply check passed (%d users, groups, keys and audit settings match the plan)\n", r.Checked)
 	return nil

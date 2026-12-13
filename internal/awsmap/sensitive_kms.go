@@ -25,11 +25,15 @@ import (
 var kmsReads = []string{"kms:DescribeKey", "kms:GetKeyPolicy", "kms:GetKeyRotationStatus", "kms:ListResourceTags", "kms:ListAliases", "kms:ListKeys"}
 
 func init() {
+	// KMS writes are never allowed on any key: other KMS types (key policies,
+	// grants, replica and external keys) fail closed until mapped exactly,
+	// and other resources' KMS actions are left out.
+	guardedServices["kms"] = "aws_kms_"
+
 	register("aws_kms_key", mapper{
-		update: []string{"kms:TagResource", "kms:UntagResource"},
 		delete: []string{"kms:ScheduleKeyDeletion"},
 		arns: func(c ctx) ([]string, error) {
-			if c.op == tfplan.OpCreate {
+			if c.op != tfplan.OpDelete {
 				return nil, nil // see extra
 			}
 			a, err := c.need("arn")
@@ -121,6 +125,9 @@ func kmsKeyGrants(c ctx) ([]Grant, error) {
 			acts = append(acts, "kms:UpdateKeyDescription")
 		}
 		if changed("policy") {
+			if _, ok := c.rc.Value(c.op, "policy"); !ok {
+				return nil, fmt.Errorf("the new key policy is not known until apply, so asplanned can't check it on this existing key; make it known at plan time")
+			}
 			acts = append(acts, "kms:PutKeyPolicy")
 		}
 		if changed("enable_key_rotation") || changed("rotation_period_in_days") {
@@ -141,7 +148,8 @@ func kmsKeyGrants(c ctx) ([]Grant, error) {
 			gs = append(gs, Grant{Actions: acts, Resources: []string{a},
 				Condition: map[string]map[string][]string{"BoolIfExists": {"kms:BypassPolicyLockoutSafetyCheck": {"false"}}}})
 		}
-		return gs, nil
+		tg, err := c.tagChangeGrants("kms:TagResource", "kms:UntagResource", []string{a})
+		return append(gs, tg...), err
 	}
 
 	// Create.
@@ -154,12 +162,15 @@ func kmsKeyGrants(c ctx) ([]Grant, error) {
 		return nil, fmt.Errorf("the key spec and usage must be known at plan time")
 	}
 	multi, ok := boolAttr(c.rc, c.op, "multi_region", false)
+	if !ok && !configured(c.p, c.rc, "multi_region") {
+		multi, ok = false, true // not set: the provider creates a single-Region key
+	}
 	if !ok {
 		return nil, fmt.Errorf("%q is not known until apply, so asplanned can't scope it", "multi_region")
 	}
 	tags, ok := knownTags(c.rc, c.op)
-	if !ok {
-		return nil, fmt.Errorf("the key's tags must be known at plan time")
+	if !ok || len(tags) == 0 {
+		return nil, fmt.Errorf("a new key needs tags known at plan time (tags or the provider's default_tags): its ID is random, so asplanned finds it by its tags")
 	}
 	cond := map[string]map[string][]string{
 		"StringEquals":              {"kms:KeySpec": {spec}, "kms:KeyUsage": {usage}},
@@ -167,16 +178,12 @@ func kmsKeyGrants(c ctx) ([]Grant, error) {
 		"BoolIfExists":              {"kms:BypassPolicyLockoutSafetyCheck": {"false"}, "kms:MultiRegion": {fmt.Sprint(multi)}},
 		"ForAllValues:StringEquals": {"aws:TagKeys": sortedKeys(tags)},
 	}
-	if len(tags) == 0 {
-		delete(cond, "ForAllValues:StringEquals")
-		cond["Null"] = map[string][]string{"aws:TagKeys": {"true"}}
-	}
 	for _, k := range sortedKeys(tags) {
 		cond["StringEquals"]["aws:RequestTag/"+k] = []string{tags[k]}
 	}
 	keys := fmt.Sprintf("arn:%s:kms:%s:%s:key/*", c.t.Partition, c.t.Region, c.t.Account)
 	gs = append(gs, Grant{Actions: []string{"kms:CreateKey"}, Resources: []string{"*"}, Condition: cond})
-	if len(tags) > 0 {
+	{
 		// Tag-on-create needs TagResource on every key; only these exact tags.
 		tagCond := map[string]map[string][]string{
 			"StringEquals":              {},
@@ -187,25 +194,20 @@ func kmsKeyGrants(c ctx) ([]Grant, error) {
 		}
 		gs = append(gs, Grant{Actions: []string{"kms:TagResource"}, Resources: []string{keys}, Condition: tagCond})
 	}
-	if rotate {
-		// The new key's ID isn't known. Turning rotation on for another key
-		// with the same tags does no harm.
-		rc := map[string]map[string][]string{}
-		if len(tags) > 0 {
-			rc["StringEquals"] = map[string][]string{}
-			for _, k := range sortedKeys(tags) {
-				rc["StringEquals"]["aws:ResourceTag/"+k] = []string{tags[k]}
-			}
-		}
-		if p, ok := c.rc.Change.After["rotation_period_in_days"].(float64); ok && p > 0 {
-			rc["NumericEquals"] = map[string][]string{"kms:RotationPeriodInDays": {fmt.Sprint(int(p))}}
-		}
-		g := Grant{Actions: []string{"kms:EnableKeyRotation"}, Resources: []string{keys}}
-		if len(rc) > 0 {
-			g.Condition = rc
-		}
-		gs = append(gs, g)
+	// Writes on the new key are limited to keys with its tags. KMS refuses
+	// to create a key whose policy the caller couldn't change afterwards, so
+	// PutKeyPolicy is needed even though the provider doesn't call it. The
+	// post-apply check compares the policy and tags of every key this
+	// account can read with the snapshot from before the apply.
+	byTag := map[string]map[string][]string{"StringEquals": {}}
+	for _, k := range sortedKeys(tags) {
+		byTag["StringEquals"]["aws:ResourceTag/"+k] = []string{tags[k]}
 	}
+	acts := []string{"kms:PutKeyPolicy"}
+	if rotate {
+		acts = append(acts, "kms:EnableKeyRotation")
+	}
+	gs = append(gs, Grant{Actions: acts, Resources: []string{keys}, Condition: byTag})
 	return gs, nil
 }
 

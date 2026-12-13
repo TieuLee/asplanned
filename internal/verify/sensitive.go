@@ -59,6 +59,7 @@ type KMSAPI interface {
 type CloudTrailAPI interface {
 	GetTrail(context.Context, *cloudtrail.GetTrailInput, ...func(*cloudtrail.Options)) (*cloudtrail.GetTrailOutput, error)
 	GetTrailStatus(context.Context, *cloudtrail.GetTrailStatusInput, ...func(*cloudtrail.Options)) (*cloudtrail.GetTrailStatusOutput, error)
+	GetEventSelectors(context.Context, *cloudtrail.GetEventSelectorsInput, ...func(*cloudtrail.Options)) (*cloudtrail.GetEventSelectorsOutput, error)
 }
 
 type GuardDutyAPI interface {
@@ -114,11 +115,13 @@ type Snapshot struct {
 	oidc   map[string]bool
 	keys   map[string]bool              // every key ID
 	tags   map[string]map[string]string // tags of readable customer keys
+	policy map[string]string            // key policies of the same keys
 }
 
 // entity is the access an IAM user or group had.
 type entity struct {
 	inline, attached, groups, members []string
+	docs                              map[string]string // inline policy documents
 }
 
 // Before takes the snapshot the check compares with.
@@ -144,10 +147,8 @@ func Before(ctx context.Context, c Clients, e awsmap.Sensitive) (*Snapshot, erro
 		if s.keys, err = keyIDs(ctx, c.KMS); err != nil {
 			return nil, err
 		}
-		if createsTaggedKeys(e) {
-			if s.tags, err = customerKeyTags(ctx, c.KMS, s.keys); err != nil {
-				return nil, err
-			}
+		if s.tags, s.policy, err = customerKeys(ctx, c.KMS, s.keys); err != nil {
+			return nil, err
 		}
 	}
 	return s, nil
@@ -159,15 +160,18 @@ func Sensitive(ctx context.Context, c Clients, e awsmap.Sensitive, before *Snaps
 	if before == nil {
 		return r, errors.New("no snapshot from before the apply")
 	}
+	// Every step runs even if one fails, so an error in one (which a
+	// provider could cause) doesn't hide a mismatch in another.
 	steps := []func(context.Context, Clients, awsmap.Sensitive, *Snapshot, *Report) error{
 		checkUsers, checkGroups, checkNamedPolicies, checkOIDC, checkKeys, checkAudit,
 	}
+	var errs []error
 	for _, step := range steps {
 		if err := step(ctx, c, e, before, &r); err != nil {
-			return r, err
+			errs = append(errs, err)
 		}
 	}
-	return r, nil
+	return r, errors.Join(errs...)
 }
 
 func sortedNames[T any](m map[string]T) []string {

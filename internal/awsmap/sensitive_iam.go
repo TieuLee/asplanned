@@ -20,15 +20,25 @@ import (
 func init() {
 	register("aws_iam_openid_connect_provider", mapper{
 		create: []string{"iam:CreateOpenIDConnectProvider", "iam:TagOpenIDConnectProvider"},
-		update: []string{"iam:AddClientIDToOpenIDConnectProvider", "iam:RemoveClientIDFromOpenIDConnectProvider", "iam:UpdateOpenIDConnectProviderThumbprint", "iam:TagOpenIDConnectProvider", "iam:UntagOpenIDConnectProvider"},
+		update: []string{"iam:AddClientIDToOpenIDConnectProvider", "iam:RemoveClientIDFromOpenIDConnectProvider", "iam:UpdateOpenIDConnectProviderThumbprint"},
 		delete: []string{"iam:DeleteOpenIDConnectProvider"},
 		arns:   oidcARNs,
+		extra: func(c ctx) ([]Grant, error) {
+			if c.op != tfplan.OpUpdate {
+				return nil, nil
+			}
+			arns, err := oidcARNs(c)
+			if err != nil {
+				return nil, err
+			}
+			return c.tagChangeGrants("iam:TagOpenIDConnectProvider", "iam:UntagOpenIDConnectProvider", arns)
+		},
 	})
 
 	// A service-linked role's trust and permissions are fixed by AWS. Creating
 	// one is limited to the service the plan names.
 	register("aws_iam_service_linked_role", mapper{
-		update: []string{"iam:UpdateRole", "iam:TagRole", "iam:UntagRole"},
+		update: []string{"iam:UpdateRole"},
 		delete: []string{"iam:DeleteServiceLinkedRole"},
 		arns: func(c ctx) ([]string, error) {
 			if c.op == tfplan.OpCreate {
@@ -44,6 +54,13 @@ func init() {
 			return []string{a}, nil
 		},
 		extra: func(c ctx) ([]Grant, error) {
+			if c.op == tfplan.OpUpdate {
+				a, err := c.need("arn")
+				if err != nil {
+					return nil, err
+				}
+				return c.tagChangeGrants("iam:TagRole", "iam:UntagRole", []string{a})
+			}
 			if c.op != tfplan.OpCreate {
 				return nil, nil
 			}
@@ -60,10 +77,18 @@ func init() {
 				Resources: []string{arn},
 				Condition: map[string]map[string][]string{"StringEquals": {"iam:AWSServiceName": {svc}}},
 			}}
-			if tags, ok := knownTags(c.rc, c.op); !ok || len(tags) > 0 {
-				// Tags are added after the role is created, on the service's
-				// role path only.
-				gs = append(gs, Grant{Actions: []string{"iam:TagRole"}, Resources: []string{arn}})
+			tags, ok := knownTags(c.rc, c.op)
+			if !ok {
+				return nil, fmt.Errorf("the tags must be known at plan time")
+			}
+			if len(tags) > 0 {
+				// Tags are added after the role is created: only these tags,
+				// on this service's roles.
+				cond := map[string]map[string][]string{"StringEquals": {}, "ForAllValues:StringEquals": {"aws:TagKeys": sortedKeys(tags)}}
+				for _, k := range sortedKeys(tags) {
+					cond["StringEquals"]["aws:RequestTag/"+k] = []string{tags[k]}
+				}
+				gs = append(gs, Grant{Actions: []string{"iam:TagRole"}, Resources: []string{arn}, Condition: cond})
 			}
 			return gs, nil
 		},
@@ -71,7 +96,6 @@ func init() {
 
 	register("aws_iam_user", mapper{
 		create: []string{"iam:CreateUser", "iam:TagUser"},
-		update: []string{"iam:TagUser", "iam:UntagUser"},
 		delete: []string{"iam:DeleteUser"},
 		arns: func(c ctx) ([]string, error) {
 			arns, err := c.userOrGroupARNs("user")
@@ -82,6 +106,9 @@ func init() {
 				if b, ok := c.rc.Value(c.op, "permissions_boundary"); !ok || b != c.t.Boundary {
 					return nil, fmt.Errorf("--boundary is set, so this user must set permissions_boundary = %q", c.t.Boundary)
 				}
+			}
+			if c.op == tfplan.OpUpdate {
+				return nil, nil // see extra
 			}
 			return arns, nil
 		},
@@ -116,10 +143,11 @@ func init() {
 						"iam:DeleteSigningCertificate", "iam:DeleteServiceSpecificCredential")
 				}
 			}
-			if len(acts) == 0 {
-				return nil, nil
+			gs, err := c.tagChangeGrants("iam:TagUser", "iam:UntagUser", arns)
+			if len(acts) > 0 {
+				gs = append(gs, Grant{Actions: acts, Resources: arns})
 			}
-			return []Grant{{Actions: acts, Resources: arns}}, nil
+			return gs, err
 		},
 	})
 
@@ -138,8 +166,11 @@ func init() {
 			if _, err := c.need("name"); err != nil {
 				return nil, err
 			}
-			_, arns, err := c.iamEntityARNs("user", "user")
-			return arns, err
+			user, arns, err := c.iamEntityARNs("user", "user")
+			if err != nil {
+				return nil, err
+			}
+			return arns, c.checkKnownDocument("aws_iam_user", user)
 		},
 	})
 	register("aws_iam_group_policy", mapper{
@@ -152,6 +183,9 @@ func init() {
 			}
 			group, arns, err := c.iamEntityARNs("group", "group")
 			if err != nil {
+				return nil, err
+			}
+			if err := c.checkKnownDocument("aws_iam_group", group); err != nil {
 				return nil, err
 			}
 			return arns, c.checkGroupBoundary(group)
@@ -332,6 +366,20 @@ func (c ctx) checkGroupBoundary(group string) error {
 		return fmt.Errorf("--boundary is set and group %q isn't created by this plan; its members may not have the boundary, so giving it permissions isn't allowed", group)
 	}
 	return nil
+}
+
+// checkKnownDocument: an inline policy whose document isn't known at plan
+// time can't be checked after the apply. That is only allowed on a user or
+// group this plan creates (like a new role's trust policy, with a warning);
+// on an existing one it could give its access away unnoticed.
+func (c ctx) checkKnownDocument(typ, name string) error {
+	if c.op == tfplan.OpDelete {
+		return nil
+	}
+	if _, ok := c.rc.Value(c.op, "policy"); ok || c.createdHere(typ, name) {
+		return nil
+	}
+	return fmt.Errorf("the policy document is not known until apply, so asplanned can't check it on existing %s %q; make it known at plan time", strings.TrimPrefix(typ, "aws_iam_"), name)
 }
 
 func minus(a, b []string) []string {

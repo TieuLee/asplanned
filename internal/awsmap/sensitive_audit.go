@@ -25,8 +25,8 @@ var (
 
 func init() {
 	register("aws_cloudtrail", mapper{
-		create: []string{"cloudtrail:CreateTrail", "cloudtrail:AddTags", "cloudtrail:StartLogging", "cloudtrail:PutEventSelectors", "cloudtrail:PutInsightSelectors"},
-		update: []string{"cloudtrail:UpdateTrail", "cloudtrail:AddTags", "cloudtrail:RemoveTags", "cloudtrail:StartLogging", "cloudtrail:PutEventSelectors", "cloudtrail:PutInsightSelectors"},
+		create: []string{"cloudtrail:CreateTrail", "cloudtrail:AddTags", "cloudtrail:StartLogging"},
+		update: []string{"cloudtrail:UpdateTrail", "cloudtrail:StartLogging"},
 		delete: []string{"cloudtrail:DeleteTrail"},
 		arns: func(c ctx) ([]string, error) {
 			name, err := c.need("name")
@@ -42,10 +42,37 @@ func init() {
 			if err := c.checkTrailAudit(); err != nil {
 				return nil, err
 			}
+			if c.op != tfplan.OpDelete {
+				// Where the logs go must be known, so the check after the
+				// apply can compare it.
+				if _, err := c.need("s3_bucket_name"); err != nil {
+					return nil, err
+				}
+			}
 			return []string{fmt.Sprintf("arn:%s:cloudtrail:%s:%s:trail/%s", c.t.Partition, c.t.Region, c.t.Account, name)}, nil
 		},
 		extra: func(c ctx) ([]Grant, error) {
 			gs := []Grant{readGrant(cloudtrailReads...)}
+			name, err := c.need("name")
+			if err != nil {
+				return nil, err
+			}
+			trail := []string{fmt.Sprintf("arn:%s:cloudtrail:%s:%s:trail/%s", c.t.Partition, c.t.Region, c.t.Account, name)}
+			// Selectors decide what is logged: only when the plan sets them.
+			for k, act := range map[string]string{"event_selector": "cloudtrail:PutEventSelectors", "advanced_event_selector": "cloudtrail:PutEventSelectors", "insight_selector": "cloudtrail:PutInsightSelectors"} {
+				if c.op == tfplan.OpDelete {
+					break
+				}
+				changed := fmt.Sprint(c.rc.Change.Before[k]) != fmt.Sprint(c.rc.Change.After[k]) || c.rc.Change.AfterUnknown[k] == true
+				if (c.op == tfplan.OpCreate && isSet(c.rc.Change.After[k])) || (c.op == tfplan.OpUpdate && changed) {
+					gs = append(gs, Grant{Actions: []string{act}, Resources: trail})
+				}
+			}
+			tg, err := c.tagChangeGrants("cloudtrail:AddTags", "cloudtrail:RemoveTags", trail)
+			if err != nil {
+				return nil, err
+			}
+			gs = append(gs, tg...)
 			if c.op == tfplan.OpUpdate && beforeBool(c.rc, "enable_logging", true) {
 				if on, _ := boolAttr(c.rc, c.op, "enable_logging", true); !on {
 					name, _ := c.need("name")
@@ -59,7 +86,7 @@ func init() {
 	})
 
 	register("aws_guardduty_detector", mapper{
-		update: []string{"guardduty:UpdateDetector", "guardduty:TagResource", "guardduty:UntagResource"},
+		update: []string{"guardduty:UpdateDetector"},
 		delete: []string{"guardduty:DeleteDetector"},
 		arns: func(c ctx) ([]string, error) {
 			switch c.op {
@@ -84,6 +111,14 @@ func init() {
 		},
 		extra: func(c ctx) ([]Grant, error) {
 			gs := []Grant{readGrant(guarddutyReads...)}
+			if c.op == tfplan.OpUpdate {
+				a, err := c.need("arn")
+				if err != nil {
+					return nil, err
+				}
+				tg, err := c.tagChangeGrants("guardduty:TagResource", "guardduty:UntagResource", []string{a})
+				return append(gs, tg...), err
+			}
 			if c.op != tfplan.OpCreate {
 				return gs, nil
 			}
@@ -170,6 +205,8 @@ func init() {
 				if err := c.requireAuditOff("deletes the AWS Config delivery channel"); err != nil {
 					return nil, err
 				}
+			} else if _, err := c.need("s3_bucket_name"); err != nil {
+				return nil, err
 			}
 			return []string{"*"}, nil
 		},
@@ -211,9 +248,10 @@ func (c ctx) checkTrailAudit() error {
 	return nil
 }
 
-// managementEvents reports whether a trail's settings log management events:
-// with no selectors they do; with basic selectors one must include them; with
-// advanced selectors one must select the Management category.
+// managementEvents reports whether a trail's settings log all management
+// events: with no selectors they do; with basic selectors one must include
+// them for All with no excluded sources; with advanced selectors one must
+// select the Management category without limiting readOnly or eventSource.
 func managementEvents(v map[string]any) bool {
 	basic, _ := v["event_selector"].([]any)
 	adv, _ := v["advanced_event_selector"].([]any)
@@ -221,12 +259,19 @@ func managementEvents(v map[string]any) bool {
 		for _, s := range adv {
 			sm, _ := s.(map[string]any)
 			fs, _ := sm["field_selector"].([]any)
+			mgmt, limited := false, false
 			for _, f := range fs {
 				fm, _ := f.(map[string]any)
 				eq, _ := fm["equals"].([]any)
-				if fm["field"] == "eventCategory" && len(eq) == 1 && eq[0] == "Management" {
-					return true
+				switch fm["field"] {
+				case "eventCategory":
+					mgmt = len(eq) == 1 && eq[0] == "Management"
+				case "readOnly", "eventSource":
+					limited = true
 				}
+			}
+			if mgmt && !limited {
+				return true
 			}
 		}
 		return false
@@ -236,7 +281,9 @@ func managementEvents(v map[string]any) bool {
 	}
 	for _, s := range basic {
 		sm, _ := s.(map[string]any)
-		if sm["include_management_events"] == true {
+		rw, _ := sm["read_write_type"].(string)
+		ex, _ := sm["exclude_management_event_sources"].([]any)
+		if sm["include_management_events"] == true && (rw == "" || rw == "All") && len(ex) == 0 {
 			return true
 		}
 	}
