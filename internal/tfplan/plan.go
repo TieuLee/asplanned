@@ -197,6 +197,10 @@ func (p *Plan) Resolve(rc ResourceChange, op Op, key string, derive Deriver) (st
 	if op == OpDelete {
 		return "", false
 	}
+	// An expression can name several resources, for example
+	// cond ? aws_iam_role.a.arn : aws_iam_role.b.arn. Which one is used isn't
+	// known until apply, so give up rather than guess.
+	found := ""
 	for _, ref := range p.references(rc, key) {
 		i := strings.LastIndex(ref, ".")
 		if i < 0 {
@@ -213,8 +217,11 @@ func (p *Plan) Resolve(rc ResourceChange, op Op, key string, derive Deriver) (st
 			continue // missing, or several instances: can't tell which one
 		}
 		if v, ok := derive(matches[0], attr); ok {
-			return v, true
+			if found != "" && found != v {
+				return "", false
+			}
+			found = v
 		}
 	}
-	return "", false
+	return found, found != ""
 }

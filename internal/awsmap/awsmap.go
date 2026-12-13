@@ -298,7 +298,7 @@ func (c ctx) roleARNs() []string {
 		if !strings.Contains(k, "role") {
 			continue
 		}
-		if v, ok := c.p.Resolve(c.rc, c.op, k, c.derive); ok && strings.HasPrefix(v, "arn:") && strings.Contains(v, ":role/") {
+		if v, ok := c.p.Resolve(c.rc, c.op, k, c.derive); ok && strings.HasPrefix(v, "arn:") && strings.Contains(v, ":role/") && policySafe(k, v) == nil {
 			seen[v] = true
 		}
 	}
@@ -326,6 +326,16 @@ func SupportedActionsOnly() []string {
 // need returns a known value for key, following references to other
 // resources created in the same plan.
 func (c ctx) need(key string) (string, error) {
+	v, err := c.needRaw(key)
+	if err != nil {
+		return "", err
+	}
+	return v, policySafe(key, v)
+}
+
+// needRaw is need without the wildcard check, for values that are escaped
+// before they go into a policy (S3 object keys).
+func (c ctx) needRaw(key string) (string, error) {
 	v, ok := c.p.Resolve(c.rc, c.op, key, c.derive)
 	if !ok {
 		return "", fmt.Errorf("%q is not known until apply, so asplanned can't scope it; set it to a fixed value, or apply the resources it depends on first", key)
@@ -333,12 +343,33 @@ func (c ctx) need(key string) (string, error) {
 	return v, nil
 }
 
+// policySafe refuses values IAM would read as a wildcard or a policy
+// variable. Planned values go into resource ARNs, so bucket = "*" would
+// otherwise grant on every bucket.
+func policySafe(key, v string) error {
+	if strings.ContainsAny(v, "*?") || strings.Contains(v, "${") {
+		return fmt.Errorf("%q is %q, which contains a wildcard or policy variable, so asplanned won't put it in a policy", key, v)
+	}
+	return nil
+}
+
+// escapeIAM escapes characters IAM reads as wildcards or variables, for
+// values such as S3 object keys that may legitimately contain them.
+var escapeIAM = strings.NewReplacer("$", "${$}", "*", "${*}", "?", "${?}")
+
 // optional returns key's value for this change, or def if it isn't set.
 func (c ctx) optional(key, def string) string {
 	if v, ok := c.rc.Value(c.op, key); ok {
 		return v
 	}
 	return def
+}
+
+// optionalSafe is optional for values that go into a policy: a value with a
+// wildcard or policy variable in it is refused.
+func (c ctx) optionalSafe(key, def string) (string, error) {
+	v := c.optional(key, def)
+	return v, policySafe(key, v)
 }
 
 // idAttrs says which attribute holds the id of types whose id is their name.
@@ -459,7 +490,11 @@ func (c ctx) roleARN(nameKey string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return fmt.Sprintf("arn:%s:iam::%s:role%s%s", c.t.Partition, c.t.Account, c.optional("path", "/"), name), nil
+	path, err := c.optionalSafe("path", "/")
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("arn:%s:iam::%s:role%s%s", c.t.Partition, c.t.Account, path, name), nil
 }
 
 // passRoleIfSet allows passing the role in key to service, if key is set.
@@ -468,8 +503,8 @@ func passRoleIfSet(key, service string) func(ctx) ([]Grant, error) {
 		if c.op == tfplan.OpDelete {
 			return nil, nil
 		}
-		if v, set := c.rc.Change.After[key]; (!set || v == nil) && c.rc.Change.AfterUnknown[key] != true {
-			return nil, nil
+		if v, set := c.rc.Change.After[key]; (!set || v == nil || v == "") && c.rc.Change.AfterUnknown[key] != true {
+			return nil, nil // not set (an unset optional role shows as "")
 		}
 		role, err := c.need(key)
 		if err != nil {
@@ -647,7 +682,11 @@ var mappers = map[string]mapper{
 			if err != nil {
 				return nil, err
 			}
-			return []string{fmt.Sprintf("arn:%s:iam::%s:policy%s%s", c.t.Partition, c.t.Account, c.optional("path", "/"), name)}, nil
+			path, err := c.optionalSafe("path", "/")
+			if err != nil {
+				return nil, err
+			}
+			return []string{fmt.Sprintf("arn:%s:iam::%s:policy%s%s", c.t.Partition, c.t.Account, path, name)}, nil
 		},
 	},
 	"aws_s3_bucket_cors_configuration":            bucketSetting("s3:PutBucketCORS", "s3:PutBucketCORS"),
@@ -665,11 +704,11 @@ var mappers = map[string]mapper{
 			if err != nil {
 				return nil, err
 			}
-			k, err := c.need("key")
+			k, err := c.needRaw("key")
 			if err != nil {
 				return nil, err
 			}
-			return []string{fmt.Sprintf("arn:%s:s3:::%s/%s", c.t.Partition, b, strings.TrimPrefix(k, "/"))}, nil
+			return []string{fmt.Sprintf("arn:%s:s3:::%s/%s", c.t.Partition, b, escapeIAM.Replace(strings.TrimPrefix(k, "/")))}, nil
 		},
 	},
 	"aws_sns_topic_policy": {
@@ -710,7 +749,11 @@ var mappers = map[string]mapper{
 				fn = fmt.Sprintf("arn:%s:lambda:%s:%s:function:%s", c.t.Partition, c.t.Region, c.t.Account, fn)
 			}
 			// A permission on an alias or version applies to function:NAME:QUALIFIER.
-			if q := c.optional("qualifier", ""); q != "" {
+			q, err := c.optionalSafe("qualifier", "")
+			if err != nil {
+				return nil, err
+			}
+			if q != "" {
 				fn += ":" + q
 			}
 			return []string{fn}, nil
@@ -725,7 +768,11 @@ var mappers = map[string]mapper{
 			if err != nil {
 				return nil, err
 			}
-			return []string{eventRuleARN(c.t, c.rc.Change.After["event_bus_name"], name)}, nil
+			bus, err := c.optionalSafe("event_bus_name", "")
+			if err != nil {
+				return nil, err
+			}
+			return []string{eventRuleARN(c.t, bus, name)}, nil
 		},
 	},
 	"aws_cloudwatch_event_target": {
@@ -737,7 +784,11 @@ var mappers = map[string]mapper{
 			if err != nil {
 				return nil, err
 			}
-			return []string{eventRuleARN(c.t, c.optional("event_bus_name", ""), name)}, nil
+			bus, err := c.optionalSafe("event_bus_name", "")
+			if err != nil {
+				return nil, err
+			}
+			return []string{eventRuleARN(c.t, bus, name)}, nil
 		},
 		extra: passRoleIfSet("role_arn", "events.amazonaws.com"),
 	},
@@ -765,7 +816,11 @@ var mappers = map[string]mapper{
 			if err != nil {
 				return nil, err
 			}
-			return []string{fmt.Sprintf("arn:%s:iam::%s:instance-profile%s%s", c.t.Partition, c.t.Account, c.optional("path", "/"), name)}, nil
+			path, err := c.optionalSafe("path", "/")
+			if err != nil {
+				return nil, err
+			}
+			return []string{fmt.Sprintf("arn:%s:iam::%s:instance-profile%s%s", c.t.Partition, c.t.Account, path, name)}, nil
 		},
 		extra: func(c ctx) ([]Grant, error) {
 			if c.op == tfplan.OpDelete {

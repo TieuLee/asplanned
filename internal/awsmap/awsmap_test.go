@@ -300,3 +300,41 @@ func TestActionsOnlyDeleteUsesApplyRemovals(t *testing.T) {
 		t.Error("delete shouldn't get create")
 	}
 }
+
+func TestRefusesWildcardsInPlannedValues(t *testing.T) {
+	for _, tc := range []struct{ typ, after string }{
+		{"aws_s3_bucket_policy", `{"bucket":"*","policy":"{}"}`},
+		{"aws_s3_bucket_logging", `{"bucket":"prod-?"}`},
+		{"aws_sns_topic", `{"name":"${aws:username}"}`},
+		{"aws_iam_policy", `{"name":"p","path":"/*/"}`},
+		{"aws_cloudwatch_event_rule", `{"name":"r","event_bus_name":"*"}`},
+	} {
+		p := parse(t, `{"format_version":"1.2","resource_changes":[{"address":"`+tc.typ+`.x","mode":"managed","type":"`+tc.typ+`","provider_name":"registry.terraform.io/hashicorp/aws","change":{"actions":["create"],"after":`+tc.after+`}}]}`)
+		r := Map(p, target)
+		if len(r.Problems) != 1 || !strings.Contains(r.Problems[0].Reason, "wildcard") {
+			t.Errorf("%s %s: want a wildcard refusal, got grants=%v problems=%v", tc.typ, tc.after, r.Grants, r.Problems)
+		}
+	}
+}
+
+func TestS3ObjectKeyIsEscaped(t *testing.T) {
+	p := parse(t, `{"format_version":"1.2","resource_changes":[{"address":"aws_s3_object.o","mode":"managed","type":"aws_s3_object","provider_name":"registry.terraform.io/hashicorp/aws","change":{"actions":["create"],"after":{"bucket":"b","key":"a*/?${x}"}}}]}`)
+	r := Map(p, target)
+	want := "arn:aws:s3:::b/a${*}/${?}${$}{x}"
+	if len(r.Problems) != 0 || !slices.Contains(allResources(r.Grants), want) {
+		t.Errorf("want %s, got grants=%v problems=%v", want, r.Grants, r.Problems)
+	}
+}
+
+func TestEmptyOptionalRoleIsNotPassed(t *testing.T) {
+	p := parse(t, `{"format_version":"1.2","resource_changes":[{"address":"aws_cloudwatch_event_target.t","mode":"managed","type":"aws_cloudwatch_event_target","provider_name":"registry.terraform.io/hashicorp/aws","change":{"actions":["update"],"before":{"rule":"r","target_id":"t","arn":"arn:aws:sns:eu-west-1:111122223333:x","role_arn":""},"after":{"rule":"r","target_id":"t","arn":"arn:aws:sns:eu-west-1:111122223333:x","role_arn":""}}}]}`)
+	r := Map(p, target)
+	if len(r.Problems) != 0 {
+		t.Fatalf("problems: %v", r.Problems)
+	}
+	for _, g := range r.Grants {
+		if slices.Contains(g.Actions, "iam:PassRole") {
+			t.Errorf("unexpected PassRole: %v", g)
+		}
+	}
+}
