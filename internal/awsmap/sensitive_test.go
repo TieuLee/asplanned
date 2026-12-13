@@ -127,8 +127,10 @@ func TestServiceLinkedRole(t *testing.T) {
 		!slices.Equal(g[0].Condition["StringEquals"]["iam:AWSServiceName"], []string{"opensearchservice.amazonaws.com"}) {
 		t.Errorf("got %+v", g)
 	}
-	r = planOf(t, nil, rc{addr: "aws_iam_service_linked_role.x", actions: "create", after: map[string]any{"aws_service_name": "*"}})
+	r = planOf(t, nil, rc{addr: "aws_iam_service_linked_role.x", actions: "create", after: map[string]any{"aws_service_name": "evil.example.com"}})
 	oneProblem(t, r, "not an AWS service principal")
+	r = planOf(t, nil, rc{addr: "aws_iam_service_linked_role.x", actions: "create", after: map[string]any{"aws_service_name": "*"}})
+	oneProblem(t, r, "wildcard")
 }
 
 func TestUserExactAndBoundary(t *testing.T) {
