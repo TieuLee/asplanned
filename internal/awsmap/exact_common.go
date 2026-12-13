@@ -125,12 +125,24 @@ func readsGrant(c ctx) []Grant {
 // dataReads are lower-case prefixes of Get actions that return data.
 var dataReads = []string{"getsecretvalue", "getobject", "getparameter", "getitem", "getrecords", "getshard", "getlogevents",
 	"getqueryresults", "getdownloadurl", "getauthorizationtoken", "getfunction", "getlayerversion", "getcredentials",
-	"getsessiontoken", "getpassword", "getkey", "getsecret", "getdatakey", "getblob", "getfile", "getcontent"}
+	"getsessiontoken", "getpassword", "getkey", "getsecret", "getdatakey", "getblob", "getfile", "getcontent",
+	"getclustercredentials", "getfederationtoken", "getlogrecord"}
+
+// notBroadReads return data across the account through a configuration-like
+// name, so they're never allowed on any resource either. Mappers that need
+// one grant it on the exact resource (scheduler:GetSchedule returns targets'
+// input payloads; the others return user data or environment variables).
+var notBroadReads = map[string]bool{
+	"scheduler:getschedule":           true,
+	"ec2:describeinstanceattribute":   true,
+	"lambda:listfunctions":            true,
+	"lambda:getfunctionconfiguration": true,
+}
 
 // configRead reports whether a lower-case action only reads configuration.
 func configRead(l string) bool {
 	_, verb, ok := strings.Cut(l, ":")
-	if !ok {
+	if !ok || notBroadReads[l] {
 		return false
 	}
 	switch {

@@ -126,23 +126,16 @@ func init() {
 			create: []string{"scheduler:CreateSchedule"},
 			update: []string{"scheduler:UpdateSchedule"},
 			delete: []string{"scheduler:DeleteSchedule"},
-			arns: func(c ctx) ([]string, error) {
-				// group_name is computed: unset, it's "default".
-				group := "default"
-				if _, ok := c.rc.Value(c.op, "group_name"); ok || c.configured("group_name") {
-					g, err := c.need("group_name")
-					if err != nil {
-						return nil, err
-					}
-					group = g
-				}
-				n, err := c.nameOrPrefix("name", "name_prefix")
+			arns:   scheduleARN,
+			// GetSchedule returns the target's input, so it's only allowed
+			// on this schedule.
+			extra: extras(passRoleNestedIfSet("target", "role_arn", "scheduler.amazonaws.com"), kmsIfSet("kms_key_arn", "scheduler"), reads, func(c ctx) ([]Grant, error) {
+				arns, err := scheduleARN(c)
 				if err != nil {
 					return nil, err
 				}
-				return []string{fmt.Sprintf("arn:%s:scheduler:%s:%s:schedule/%s/%s", c.t.Partition, c.t.Region, c.t.Account, group, n)}, nil
-			},
-			extra: extras(passRoleNestedIfSet("target", "role_arn", "scheduler.amazonaws.com"), kmsIfSet("kms_key_arn", "scheduler"), reads),
+				return []Grant{{Actions: []string{"scheduler:GetSchedule"}, Resources: arns}}, nil
+			}),
 		},
 	})
 	registerIDs(map[string]string{
@@ -154,4 +147,21 @@ func init() {
 		"aws_cloudwatch_event_bus":     named("name", "arn:%s:events:%s:%s:event-bus/%s"),
 		"aws_scheduler_schedule_group": named("name", "arn:%s:scheduler:%s:%s:schedule-group/%s"),
 	})
+}
+
+func scheduleARN(c ctx) ([]string, error) {
+	// group_name is computed: unset, it's "default".
+	group := "default"
+	if _, ok := c.rc.Value(c.op, "group_name"); ok || c.configured("group_name") {
+		g, err := c.need("group_name")
+		if err != nil {
+			return nil, err
+		}
+		group = g
+	}
+	n, err := c.nameOrPrefix("name", "name_prefix")
+	if err != nil {
+		return nil, err
+	}
+	return []string{fmt.Sprintf("arn:%s:scheduler:%s:%s:schedule/%s/%s", c.t.Partition, c.t.Region, c.t.Account, group, n)}, nil
 }

@@ -219,12 +219,12 @@ func TestReusedBuildersRefuseWildcards(t *testing.T) {
 }
 
 func TestReadsAreConfigOnly(t *testing.T) {
-	for _, a := range []string{"secretsmanager:GetSecretValue", "s3:GetObject", "ssm:GetParameters", "dynamodb:GetItem", "logs:GetLogEvents", "ecr:GetDownloadUrlForLayer", "s3:PutObject", "dynamodb:BatchGetItem"} {
+	for _, a := range []string{"secretsmanager:GetSecretValue", "s3:GetObject", "ssm:GetParameters", "dynamodb:GetItem", "logs:GetLogEvents", "ecr:GetDownloadUrlForLayer", "s3:PutObject", "dynamodb:BatchGetItem", "scheduler:GetSchedule", "redshift:GetClusterCredentials", "lambda:GetFunctionConfiguration"} {
 		if configRead(strings.ToLower(a)) {
 			t.Errorf("%s allowed as a configuration read", a)
 		}
 	}
-	for _, a := range []string{"rds:DescribeDBSubnetGroups", "route53:GetChange", "scheduler:GetSchedule", "sns:ListTagsForResource"} {
+	for _, a := range []string{"rds:DescribeDBSubnetGroups", "route53:GetChange", "scheduler:GetScheduleGroup", "sns:ListTagsForResource"} {
 		if !configRead(strings.ToLower(a)) {
 			t.Errorf("%s should be allowed", a)
 		}
