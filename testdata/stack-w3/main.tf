@@ -1,5 +1,4 @@
-# Live test stack for the sensitive mappers (aws-sensitive). Free resources
-# except the KMS key ($1/month prorated; destroy schedules deletion in 7 days).
+# Live test stack for the sensitive mappers (aws-sensitive). Free resources.
 terraform {
   required_providers {
     aws = { source = "hashicorp/aws", version = "= 6.74.0" }
@@ -52,27 +51,7 @@ resource "aws_iam_group_policy_attachment" "ro" {
   policy_arn = "arn:aws:iam::aws:policy/job-function/ViewOnlyAccess"
 }
 
-resource "aws_kms_key" "k" {
-  description             = "${local.p} test key"
-  deletion_window_in_days = 7
-  enable_key_rotation     = true
-  tags                    = { Name = "${local.p}-key" }
-  policy = jsonencode({
-    Version = "2012-10-17"
-    Statement = [{
-      Sid       = "Account"
-      Effect    = "Allow"
-      Principal = { AWS = "arn:aws:iam::${data.aws_caller_identity.me.account_id}:root" }
-      Action    = "kms:*"
-      Resource  = "*"
-    }]
-  })
-}
-
-resource "aws_kms_alias" "a" {
-  name          = "alias/${local.p}"
-  target_key_id = aws_kms_key.k.key_id
-}
+# No aws_kms_key: creating keys fails closed (see docs/changes/aws-sensitive.md).
 
 # The account's first trail with management events only is free.
 resource "aws_s3_bucket" "logs" {
