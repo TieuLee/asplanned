@@ -155,6 +155,10 @@ func main() {
 		b := ps.ResourceSchemas[name].Block
 		ty := derive(name, b, filepath.Join(*src, "website/docs/r", strings.TrimPrefix(name, "azurerm_")+".html.markdown"), files[name], ops)
 		t.Types[name] = ty
+	}
+	refuseShared(t.Types)
+	for _, name := range names {
+		ty := t.Types[name]
 		fmt.Fprintf(&rep, "%s\t%s\t%s\t%s\n", name, ty.ARM, ty.ID, ty.No)
 	}
 	if *report != "" {
@@ -318,13 +322,14 @@ func importID(doc, name string) string {
 	return ""
 }
 
-// accessControl matches ARM types that grant access to something: asplanned
-// never scopes these yet (phase 2 adds checked support).
-var accessControl = regexp.MustCompile(`(?i)(^microsoft\.authorization/|roleassignment|roledefinition|accesspolic|federatedidentitycredential|^microsoft\.keyvault/|^microsoft\.managedidentity/userassignedidentities/.+|^microsoft\.resources/deployments|^microsoft\.resources/deploymentscripts|^microsoft\.resources/templatespecs|privilegedaccess|^microsoft\.aad/|^microsoft\.azureactivedirectory/|^microsoft\.management/|^microsoft\.blueprint/|^microsoft\.security/|^microsoft\.policyinsights/|^microsoft\.managedservices/|lockedresource|/locks$)`)
+// accessControl matches ARM types that grant access to something, or run
+// code with a resource's identity (VM extensions and run commands):
+// asplanned never scopes these yet (phase 2 adds checked support).
+var accessControl = regexp.MustCompile(`(?i)(^microsoft\.authorization/|roleassignment|roledefinition|accesspolic|federatedidentitycredential|^microsoft\.keyvault/|^microsoft\.managedidentity/userassignedidentities/.+|^microsoft\.resources/deployments|^microsoft\.resources/deploymentscripts|^microsoft\.resources/templatespecs|privilegedaccess|^microsoft\.aad/|^microsoft\.azureactivedirectory/|^microsoft\.management/|^microsoft\.blueprint/|^microsoft\.security/|^microsoft\.policyinsights/|^microsoft\.managedservices/|lockedresource|/locks$|administrators$|principalassignments$|/users$|^microsoft\.(compute|hybridcompute)/.*/(extensions|runcommands)$|^microsoft\.kubernetesconfiguration/)`)
 
 // accessNames catches the same by Terraform type name, in case an ID
 // doesn't say.
-var accessNames = regexp.MustCompile(`(role_assignment|role_definition|role_management|access_policy|federated_identity|_pim_|^azurerm_pim|key_vault|managed_hardware_security_module|_lock$|policy_assignment|policy_definition|policy_set_definition|policy_exemption|policy_remediation|lighthouse|management_group|blueprint|security_center|advanced_threat_protection|sentinel|template_deployment|resource_deployment_script|marketplace|role_)`)
+var accessNames = regexp.MustCompile(`(role_assignment|role_definition|role_management|access_policy|federated_identity|_pim_|^azurerm_pim|key_vault|managed_hardware_security_module|_lock$|policy_assignment|policy_definition|policy_set_definition|policy_exemption|policy_remediation|lighthouse|management_group|blueprint|security_center|advanced_threat_protection|sentinel|template_deployment|resource_deployment_script|marketplace|role_|principal_assignment|_admin|administrator|_user$|_extension$|run_command)`)
 
 // secretCalls are API calls that read keys, secrets or credentials. They are
 // POST actions (Microsoft.X/.../listKeys/action and the like) that give the
@@ -345,6 +350,9 @@ func derive(name string, b block, doc, file string, ops map[string]string) Type 
 	ty, err := template(id, b, file)
 	if err != nil {
 		return Type{No: err.Error()}
+	}
+	if ty.ARM == "Microsoft.Resources/subscriptions/resourceGroups" && name != "azurerm_resource_group" {
+		return Type{No: "its documented ID is a resource group's, so asplanned can't tell what it changes"}
 	}
 	canon, ok := ops[strings.ToLower(ty.ARM+"/write")]
 	if !ok {
@@ -804,4 +812,48 @@ func callArgs(s string) ([]string, bool) {
 		}
 	}
 	return nil, false
+}
+
+// refuseShared refuses types whose ID ends in an attribute other than name
+// when another type has the same ARM type: such a type is usually a setting
+// stored on another type's resource (an API's policy, a product's policy),
+// and granting write or delete for the ARM type would cover the whole
+// resource.
+func refuseShared(types map[string]Type) {
+	by := map[string][]string{}
+	for n, t := range types {
+		if t.No == "" && !t.Writes {
+			by[strings.ToLower(t.ARM)] = append(by[strings.ToLower(t.ARM)], n)
+		}
+	}
+	// A leaf held in an attribute named for the leaf's own type
+	// (apis/{api_name}) is the parent's reference to an existing resource:
+	// the type configures that resource rather than creating its own.
+	for n, t := range types {
+		if t.No != "" || t.Writes {
+			continue
+		}
+		i := strings.LastIndex(t.ID, "/{")
+		j := strings.LastIndex(t.ID[:max(i, 0)], "/")
+		if i < 0 || j < 0 || !strings.HasSuffix(t.ID, "}") {
+			continue
+		}
+		leafAttr, leafKey := t.ID[i+2:len(t.ID)-1], t.ID[j+1:i]
+		for _, c := range append(candidates(leafKey, "_name"), candidates(leafKey, "_id")...) {
+			if c == leafAttr {
+				types[n] = Type{ARM: t.ARM, No: "its ID is the " + leafKey + " it belongs to, so asplanned can't tell which resource it changes"}
+			}
+		}
+	}
+	for _, ns := range by {
+		if len(ns) < 2 {
+			continue
+		}
+		for _, n := range ns {
+			t := types[n]
+			if !strings.HasSuffix(t.ID, "/{name}") && strings.HasSuffix(t.ID, "}") {
+				types[n] = Type{ARM: t.ARM, No: "its ID is also another type's (" + t.ARM + "), so asplanned can't tell which resource it changes"}
+			}
+		}
+	}
 }

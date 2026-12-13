@@ -172,6 +172,14 @@ func TestSensitiveTypesFailClosed(t *testing.T) {
 		"azurerm_key_vault_secret", "azurerm_federated_identity_credential", "azurerm_storage_account",
 		"azurerm_storage_container", "azurerm_management_lock", "azurerm_resource_group_policy_assignment",
 		"azurerm_cosmosdb_sql_role_assignment", "azurerm_resource_group_template_deployment",
+		// Found in review: a resource group's ID, settings stored on another
+		// type's resource, access grants, and running code on a VM.
+		"azurerm_eventgrid_partner_configuration", "azurerm_api_management_api_policy",
+		"azurerm_api_management_product_policy", "azurerm_api_management_api_operation_policy",
+		"azurerm_kusto_cluster_principal_assignment", "azurerm_postgresql_flexible_server_active_directory_administrator",
+		"azurerm_synapse_workspace_aad_admin", "azurerm_mongo_cluster_user", "azurerm_api_management_user",
+		"azurerm_virtual_machine_extension", "azurerm_virtual_machine_run_command",
+		"azurerm_virtual_machine_scale_set_extension", "azurerm_arc_machine_extension",
 	} {
 		ty, ok := table.Types[typ]
 		if !ok {
@@ -354,5 +362,18 @@ func TestSubnetWritesCarryOtherLinks(t *testing.T) {
 		if !strings.Contains(g, want) {
 			t.Errorf("missing %s in %s", want, g)
 		}
+	}
+}
+
+// An ID in a tag isn't a link: granting join on it would let a provider
+// attach the resource although the plan only changes a tag.
+func TestIDsInTagsAreNotLinks(t *testing.T) {
+	nic := rg + "/providers/Microsoft.Network/networkInterfaces/n"
+	pip := rg + "/providers/Microsoft.Network/publicIPAddresses/prod"
+	p := plan(t, rc("azurerm_network_interface", "azurerm_network_interface.n", []string{"update"},
+		map[string]any{"id": nic}, map[string]any{"id": nic, "name": "n", "resource_group_name": "app",
+			"tags": map[string]any{"x": pip}, "description": pip}))
+	if g := grants(Map(p, Target{sub})); strings.Contains(g, "publicIPAddresses") {
+		t.Errorf("got %s", g)
 	}
 }

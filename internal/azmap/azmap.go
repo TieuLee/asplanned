@@ -399,6 +399,10 @@ func Map(p *tfplan.Plan, t Target) Result {
 			problem(rc.Address, "resource type %s is not supported: %s", rc.Type, ty.No)
 			continue
 		}
+		if ty.ARM == groupType && rc.Type != "azurerm_resource_group" {
+			problem(rc.Address, "resource type %s has a resource group's ID, so asplanned can't tell what it changes", rc.Type)
+			continue
+		}
 		for _, op := range rc.Change.Ops() {
 			c := ctx{p, rc, op, t}
 			var id string
@@ -536,24 +540,27 @@ func refs(p *tfplan.Plan, rc tfplan.ResourceChange, created map[string]string) [
 			out = append(out, s)
 		}
 	}
-	var walk func(v any)
-	walk = func(v any) {
+	// Only attributes named for IDs (subnet_id, network_security_group_ids):
+	// an ID in a tag or a description is not a link, and granting join on it
+	// would let a provider link something the plan doesn't show.
+	var walk func(v any, idAttr bool)
+	walk = func(v any, idAttr bool) {
 		switch x := v.(type) {
 		case string:
-			if strings.HasPrefix(x, "/subscriptions/") {
+			if idAttr && strings.HasPrefix(x, "/subscriptions/") {
 				addID(x)
 			}
 		case []any:
 			for _, e := range x {
-				walk(e)
+				walk(e, idAttr)
 			}
 		case map[string]any:
-			for _, e := range x {
-				walk(e)
+			for k, e := range x {
+				walk(e, strings.HasSuffix(k, "_id") || strings.HasSuffix(k, "_ids"))
 			}
 		}
 	}
-	walk(rc.Change.After)
+	walk(rc.Change.After, false)
 	for _, r := range configRefs(p, rc) {
 		base, ok := strings.CutSuffix(r, ".id")
 		if !ok || strings.HasPrefix(base, "data.") {
@@ -622,12 +629,15 @@ func configRefs(p *tfplan.Plan, rc tfplan.ResourceChange) []string {
 	}
 	want := configKey(rc)
 	var out []string
-	var collect func(v any)
-	collect = func(v any) {
+	// collect gathers references under attributes named for IDs; nested
+	// blocks are maps of attribute names too.
+	var collect func(attr string, v any)
+	collect = func(attr string, v any) {
+		isID := strings.HasSuffix(attr, "_id") || strings.HasSuffix(attr, "_ids")
 		switch x := v.(type) {
 		case map[string]any:
 			for k, e := range x {
-				if k == "references" {
+				if k == "references" && isID {
 					if l, ok := e.([]any); ok {
 						for _, r := range l {
 							if s, ok := r.(string); ok {
@@ -637,11 +647,14 @@ func configRefs(p *tfplan.Plan, rc tfplan.ResourceChange) []string {
 						continue
 					}
 				}
-				collect(e)
+				if k == "references" || k == "constant_value" {
+					continue
+				}
+				collect(k, e)
 			}
 		case []any:
 			for _, e := range x {
-				collect(e)
+				collect(attr, e)
 			}
 		}
 	}
@@ -651,10 +664,10 @@ func configRefs(p *tfplan.Plan, rc tfplan.ResourceChange) []string {
 			if prefix+r.Address != want {
 				continue
 			}
-			for _, raw := range r.Expressions {
+			for k, raw := range r.Expressions {
 				var v any
 				if json.Unmarshal(raw, &v) == nil {
-					collect(v)
+					collect(k, v)
 				}
 			}
 		}
