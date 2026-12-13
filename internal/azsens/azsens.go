@@ -34,6 +34,10 @@ type Options struct {
 	// AllowPrivileged lets the plan assign roles that can change access
 	// control (--allow-privileged-role-assignments).
 	AllowPrivileged bool
+	// AllowVaultWrites lets the plan write a Key Vault that already exists
+	// (--allow-key-vault-writes): during the run, anything acting as the
+	// apply identity could give itself access to that vault's secrets.
+	AllowVaultWrites bool
 }
 
 // Checked is a plan that passed Vet: its role assignments with their role
@@ -42,6 +46,11 @@ type Checked struct {
 	RoleAssignments []azmap.RoleAssignment
 	Conditionals    []azrun.Conditional
 	Vaults          []azmap.Vault
+	Accounts        []azmap.Account
+	// Groups: for each type created on a whole resource group (lower-case
+	// ARM type), those groups. After the run, every resource of the type
+	// there must be one the plan contains.
+	Groups map[string][]string
 }
 
 // Built-in roles that manage access. Refused without AllowPrivileged.
@@ -134,7 +143,16 @@ func wildcard(p, s string) bool {
 // Vet checks a mapped plan's sensitive changes with Azure. Problems are
 // reasons to refuse the plan; err is a failure to ask Azure.
 func Vet(ctx context.Context, api API, res azmap.Result, o Options) (*Checked, []string, error) {
-	chk := &Checked{Vaults: res.Vaults}
+	chk := &Checked{Vaults: res.Vaults, Accounts: res.Accounts, Groups: map[string][]string{}}
+	for _, c := range res.Checks {
+		t := strings.ToLower(c.Type)
+		if t != vaultType && t != storageType {
+			continue
+		}
+		if _, ok := parseGroup(c.Scope); ok {
+			chk.Groups[t] = append(chk.Groups[t], c.Scope)
+		}
+	}
 	var problems []string
 	bad := func(addr, format string, args ...any) {
 		problems = append(problems, addr+": "+fmt.Sprintf(format, args...))
@@ -199,7 +217,32 @@ func Vet(ctx context.Context, api API, res azmap.Result, o Options) (*Checked, [
 		chk.RoleAssignments = append(chk.RoleAssignments, ra)
 	}
 
+	// A soft-deleted vault keeps its secrets and access policies, and a
+	// vaults/write on its old group can recover it.
+	if len(chk.Groups[vaultType]) > 0 {
+		var del struct {
+			Value []struct {
+				Properties struct {
+					VaultID string `json:"vaultId"`
+				} `json:"properties"`
+			} `json:"value"`
+		}
+		code, err := api.Get(ctx, "/subscriptions/"+o.Subscription+"/providers/Microsoft.KeyVault/deletedVaults?api-version=2023-07-01", &del)
+		if err != nil || code == http.StatusNotFound {
+			return nil, nil, fmt.Errorf("listing soft-deleted Key Vaults: %v (status %d)", err, code)
+		}
+		for _, g := range chk.Groups[vaultType] {
+			for _, d := range del.Value {
+				if strings.HasPrefix(strings.ToLower(d.Properties.VaultID), strings.ToLower(g)+"/") {
+					bad(g, "has the soft-deleted vault %s, which a vault create there could recover with its secrets and access policies; purge or recover it first", d.Properties.VaultID)
+				}
+			}
+		}
+	}
 	for _, v := range res.Vaults {
+		if v.Existing && !o.AllowVaultWrites {
+			bad(v.ID, "the plan writes this existing vault (its properties or access policies); Azure can't limit that write to the planned policies, so the run could give itself access to the vault's secrets. Pass --allow-key-vault-writes if you accept that")
+		}
 		for _, ap := range v.Allowed {
 			if strings.EqualFold(ap.ObjectID, apply) || (o.ApplyClientID != "" && strings.EqualFold(ap.ApplicationID, o.ApplyClientID)) {
 				bad(v.ID, "an access policy gives the apply identity itself access to the vault; asplanned never lets the apply identity grant itself access")
@@ -279,4 +322,18 @@ func clause(action, source string, pairs []pair) string {
 			source, p.role, source, p.principal))
 	}
 	return fmt.Sprintf("((!(ActionMatches{'%s'})) OR (%s))", action, strings.Join(alts, " OR "))
+}
+
+const (
+	vaultType   = "microsoft.keyvault/vaults"
+	storageType = "microsoft.storage/storageaccounts"
+)
+
+// parseGroup reports whether id is a resource group ID.
+func parseGroup(id string) (string, bool) {
+	p := strings.Split(strings.TrimPrefix(id, "/"), "/")
+	if len(p) != 4 || !strings.EqualFold(p[0], "subscriptions") || !strings.EqualFold(p[2], "resourceGroups") {
+		return "", false
+	}
+	return id, true
 }

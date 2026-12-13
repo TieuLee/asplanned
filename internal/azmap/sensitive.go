@@ -84,6 +84,14 @@ type Vault struct {
 	ID      string
 	Created bool
 	Deleted bool
+	// Existing: the plan writes a vault that exists before the run (its
+	// properties or access policies). Azure can't limit such a write to the
+	// planned policies, so anything running as the apply identity could
+	// give itself access to the vault's secrets for the length of the run.
+	Existing bool
+	// Settings are the planned values of the vault's other access settings
+	// (ARM property paths), compared after the run.
+	Settings map[string]string
 	// RBAC is the planned enableRbacAuthorization when the plan writes the
 	// vault itself.
 	RBAC *bool
@@ -91,6 +99,82 @@ type Vault struct {
 	Allowed map[string]AccessPolicy
 	// Removable: policy keys the plan removes.
 	Removable map[string]bool
+}
+
+// Account is a storage account the plan creates, changes or deletes, with
+// the planned values of its access settings (ARM property paths), compared
+// after the run.
+type Account struct {
+	ID       string
+	Created  bool
+	Deleted  bool
+	Settings map[string]string
+}
+
+// onOff turns a planned bool into Azure's Enabled/Disabled.
+func onOff(v any) string {
+	if b, ok := v.(bool); ok {
+		if b {
+			return "Enabled"
+		}
+		return "Disabled"
+	}
+	return ""
+}
+
+func boolStr(v any) string {
+	if b, ok := v.(bool); ok {
+		return fmt.Sprint(b)
+	}
+	return ""
+}
+
+// first returns key from the first element of a block list.
+func first(vals map[string]any, block, key string) any {
+	l, _ := vals[block].([]any)
+	if len(l) == 0 {
+		return nil
+	}
+	m, _ := l[0].(map[string]any)
+	return m[key]
+}
+
+func str(v any) string { s, _ := v.(string); return s }
+
+// settings keeps the known, non-empty values.
+func settings(kv map[string]string) map[string]string {
+	out := map[string]string{}
+	for k, v := range kv {
+		if v != "" {
+			out[k] = v
+		}
+	}
+	return out
+}
+
+// vaultSettings and accountSettings are the settings asplanned compares
+// after the run, by ARM property path: each can open a vault's or an
+// account's data to more people.
+func vaultSettings(after map[string]any) map[string]string {
+	return settings(map[string]string{
+		"enabledForDeployment":         boolStr(after["enabled_for_deployment"]),
+		"enabledForTemplateDeployment": boolStr(after["enabled_for_template_deployment"]),
+		"enabledForDiskEncryption":     boolStr(after["enabled_for_disk_encryption"]),
+		"publicNetworkAccess":          onOff(after["public_network_access_enabled"]),
+		"networkAcls.defaultAction":    str(first(after, "network_acls", "default_action")),
+	})
+}
+
+func accountSettings(after map[string]any) map[string]string {
+	return settings(map[string]string{
+		"allowBlobPublicAccess":     boolStr(after["allow_nested_items_to_be_public"]),
+		"allowSharedKeyAccess":      boolStr(after["shared_access_key_enabled"]),
+		"publicNetworkAccess":       onOff(after["public_network_access_enabled"]),
+		"networkAcls.defaultAction": str(first(after, "network_rules", "default_action")),
+		"isLocalUserEnabled":        boolStr(after["local_user_enabled"]),
+		"isSftpEnabled":             boolStr(after["sftp_enabled"]),
+		"azureFilesIdentityBasedAuthentication.defaultSharePermission": str(first(after, "azure_files_authentication", "default_share_level_permission")),
+	})
 }
 
 var guidRE = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
@@ -106,6 +190,7 @@ type mapper struct {
 	created  map[string]bool
 	groups   map[string]bool
 	vaults   map[string]*Vault
+	accounts map[string]*Account
 	add      func(addr, scope string, actions ...string) bool
 	problem  func(addr, format string, args ...any)
 	setTier  func(addr string, tr Tier)
@@ -574,7 +659,10 @@ func (m *mapper) keyVault(rc tfplan.ResourceChange) {
 		default:
 			if op == tfplan.OpCreate {
 				v.Created = true
+			} else {
+				v.Existing = true
 			}
+			v.Settings = vaultSettings(rc.Change.After)
 			rbac, _ := rc.Change.After["rbac_authorization_enabled"].(bool)
 			if b, ok := rc.Change.After["enable_rbac_authorization"].(bool); ok && b {
 				rbac = true
@@ -647,6 +735,7 @@ func (m *mapper) accessPolicy(rc tfplan.ResourceChange) {
 			m.check(addr, scope, vaultType, "the vault is new, so accessPolicies/write is granted on every vault in the group")
 			m.setTier(addr, TierGroup)
 		} else {
+			v.Existing = true
 			m.setTier(addr, TierExact)
 		}
 		switch op {
@@ -704,9 +793,20 @@ func (m *mapper) storageAccount(rc tfplan.ResourceChange) {
 			sort.Strings(writes)
 		}
 		a, ok := m.createOrExact(rc, op, storageType, writes)
-		if !ok || op == tfplan.OpDelete {
+		if !ok {
 			continue
 		}
+		k := strings.ToLower(a.String())
+		if m.accounts[k] == nil {
+			m.accounts[k] = &Account{ID: a.String()}
+		}
+		acc := m.accounts[k]
+		if op == tfplan.OpDelete {
+			acc.Deleted = true
+			continue
+		}
+		acc.Created = acc.Created || op == tfplan.OpCreate
+		acc.Settings = accountSettings(rc.Change.After)
 		// The provider reads the keys after every write, but carries on
 		// without them (the key attributes are then empty). Only grant
 		// listKeys when the configuration uses them, and only on an

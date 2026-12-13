@@ -72,6 +72,7 @@ type Result struct {
 	// Azure before and after the run.
 	RoleAssignments []RoleAssignment
 	Vaults          []Vault
+	Accounts        []Account
 }
 
 // Check lists the resources of one type at a scope and passes only if
@@ -466,7 +467,7 @@ func Map(p *tfplan.Plan, t Target) Result {
 		}
 	}
 
-	m := &mapper{p: p, t: t, res: &res, created: created, groups: groups, vaults: map[string]*Vault{},
+	m := &mapper{p: p, t: t, res: &res, created: created, groups: groups, vaults: map[string]*Vault{}, accounts: map[string]*Account{},
 		add: add, problem: problem, setTier: setTier, scopeFor: scopeFor, check: check}
 	// refs grants what a resource's links to other resources need.
 	m.refs = func(rc tfplan.ResourceChange, a armID) {
@@ -602,6 +603,25 @@ func Map(p *tfplan.Plan, t Target) Result {
 			}
 			m.refs(rc, a)
 		}
+	}
+	for _, a := range m.accounts {
+		res.Accounts = append(res.Accounts, *a)
+	}
+	sort.Slice(res.Accounts, func(i, j int) bool { return res.Accounts[i].ID < res.Accounts[j].ID })
+	// A grant on a whole group reaches a vault or account the plan only
+	// deletes, before it is deleted: for these types, only resources the
+	// plan writes count as covered.
+	for i, c := range res.Checks {
+		if !strings.EqualFold(c.Type, vaultType) && !strings.EqualFold(c.Type, storageType) {
+			continue
+		}
+		allowed := map[string]bool{}
+		for id := range c.Allowed {
+			if !changed["delete"][id] || created[id] {
+				allowed[id] = true
+			}
+		}
+		res.Checks[i].Allowed = allowed
 	}
 	for _, v := range m.vaults {
 		res.Vaults = append(res.Vaults, *v)

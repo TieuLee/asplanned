@@ -394,3 +394,53 @@ func TestNewIdentityUseIsRefused(t *testing.T) {
 		t.Errorf("identity in another subscription: got %v", r.Problems)
 	}
 }
+
+func TestVaultExistingAndSettings(t *testing.T) {
+	id := rg + "/providers/Microsoft.KeyVault/vaults/v"
+	base := func() map[string]any {
+		return map[string]any{"id": id, "name": "v", "resource_group_name": "app", "location": "uksouth", "tenant_id": tenant,
+			"public_network_access_enabled": false}
+	}
+	upd := Map(plan(t, rc("azurerm_key_vault", "azurerm_key_vault.v", []string{"update"}, base(), base())), Target{sub})
+	if len(upd.Vaults) != 1 || !upd.Vaults[0].Existing || upd.Vaults[0].Settings["publicNetworkAccess"] != "Disabled" {
+		t.Errorf("update: %+v", upd.Vaults)
+	}
+	cr := Map(plan(t, rc("azurerm_key_vault", "azurerm_key_vault.v", []string{"create"}, nil, base())), Target{sub})
+	if len(cr.Vaults) != 1 || cr.Vaults[0].Existing || !cr.Vaults[0].Created {
+		t.Errorf("create: %+v", cr.Vaults)
+	}
+}
+
+// A vault created and another deleted in the same group: the one being
+// deleted may not count as already there, or a recovery could hide as it.
+func TestGroupCheckLeavesOutDeletedVaults(t *testing.T) {
+	gone := rg + "/providers/Microsoft.KeyVault/vaults/old"
+	p := plan(t,
+		rc("azurerm_key_vault", "azurerm_key_vault.v", []string{"create"}, nil,
+			map[string]any{"name": "v", "resource_group_name": "app", "location": "uksouth", "tenant_id": tenant}),
+		rc("azurerm_key_vault", "azurerm_key_vault.old", []string{"delete"},
+			map[string]any{"id": gone, "name": "old", "resource_group_name": "app", "location": "uksouth", "tenant_id": tenant}, nil))
+	r := Map(p, Target{sub})
+	if len(r.Problems) > 0 {
+		t.Fatal(r.Problems)
+	}
+	for _, c := range r.Checks {
+		for a := range c.Allowed {
+			if strings.EqualFold(a, gone) {
+				t.Errorf("deleted vault allowed in %+v", c)
+			}
+		}
+	}
+}
+
+func TestStorageAccountRecorded(t *testing.T) {
+	after := map[string]any{"name": "s", "resource_group_name": "app", "location": "uksouth",
+		"shared_access_key_enabled": false, "allow_nested_items_to_be_public": false}
+	r := Map(features(plan(t, rc("azurerm_storage_account", "azurerm_storage_account.s", []string{"create"}, nil, after)), noDataPlane), Target{sub})
+	if len(r.Problems) > 0 {
+		t.Fatal(r.Problems)
+	}
+	if len(r.Accounts) != 1 || r.Accounts[0].Settings["allowSharedKeyAccess"] != "false" || r.Accounts[0].Settings["allowBlobPublicAccess"] != "false" {
+		t.Errorf("accounts %+v", r.Accounts)
+	}
+}

@@ -291,6 +291,17 @@ func (c *Client) Grant(ctx context.Context, runID, principal string, scopes map[
 				return g, err
 			}
 		}
+		if r.condition != "" {
+			// The condition is what keeps this grant to the plan: make
+			// sure Azure stored it.
+			var got roleAssignment
+			if _, err := c.do(ctx, http.MethodGet, raID, nil, &got); err != nil {
+				return g, err
+			}
+			if got.Properties.Condition != r.condition || !strings.EqualFold(got.Properties.PrincipalID, principal) {
+				return g, fmt.Errorf("role assignment %s came back without its condition", raID)
+			}
+		}
 	}
 	return g, nil
 }
@@ -433,16 +444,27 @@ func wildcard(p, s string) bool {
 // subscription. asplanned needs an apply identity with none: any standing
 // access would be on top of what the plan allows.
 func (c *Client) Standing(ctx context.Context, subscription, principal string) ([]string, error) {
-	var out struct {
-		Value []roleAssignment `json:"value"`
-	}
-	path := fmt.Sprintf("/subscriptions/%s/providers/Microsoft.Authorization/roleAssignments?$filter=assignedTo('%s')", subscription, principal)
-	if _, err := c.do(ctx, http.MethodGet, path, nil, &out); err != nil {
-		return nil, err
-	}
 	var ids []string
-	for _, a := range out.Value {
-		ids = append(ids, a.ID)
+	path := fmt.Sprintf("/subscriptions/%s/providers/Microsoft.Authorization/roleAssignments?$filter=assignedTo('%s')", subscription, principal)
+	for path != "" {
+		var out struct {
+			Value    []roleAssignment `json:"value"`
+			NextLink string           `json:"nextLink"`
+		}
+		if _, err := c.do(ctx, http.MethodGet, path, nil, &out); err != nil {
+			return nil, err
+		}
+		for _, a := range out.Value {
+			ids = append(ids, a.ID)
+		}
+		path = ""
+		if out.NextLink != "" {
+			rest, ok := strings.CutPrefix(out.NextLink, Endpoint)
+			if !ok || !strings.HasPrefix(rest, "/") {
+				return nil, fmt.Errorf("unexpected nextLink %q", out.NextLink)
+			}
+			path = rest
+		}
 	}
 	return ids, nil
 }
@@ -609,4 +631,57 @@ func (c *Client) list(ctx context.Context, path string) ([]string, error) {
 		}
 	}
 	return ids, nil
+}
+
+// WaitGone waits until the apply identity (apply) has none of the actions
+// at any of the scopes, as Azure reports it: after Revoke, role
+// assignments can take minutes to stop working. No access at all to a
+// scope (403) counts as gone.
+func WaitGone(ctx context.Context, apply *Client, scopes map[string][]string, timeout time.Duration) error {
+	deadline := time.Now().Add(timeout)
+	for {
+		left, err := apply.still(ctx, scopes)
+		if err == nil && len(left) == 0 {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			if err != nil {
+				return err
+			}
+			return fmt.Errorf("still in effect after %s: %s", timeout, strings.Join(left, ", "))
+		}
+		if err := sleep(ctx, 5*time.Second); err != nil {
+			return err
+		}
+	}
+}
+
+// still lists the actions the identity still has at each scope.
+func (c *Client) still(ctx context.Context, scopes map[string][]string) ([]string, error) {
+	var left []string
+	for scope, want := range scopes {
+		var out struct {
+			Value []struct {
+				Actions    []string `json:"actions"`
+				NotActions []string `json:"notActions"`
+			} `json:"value"`
+		}
+		code, err := c.do(ctx, http.MethodGet, scope+"/providers/Microsoft.Authorization/permissions", nil, &out)
+		if code == http.StatusForbidden || code == http.StatusUnauthorized {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		for _, a := range want {
+			for _, p := range out.Value {
+				if matchesAny(p.Actions, a) && !matchesAny(p.NotActions, a) {
+					left = append(left, a+" at "+scope)
+					break
+				}
+			}
+		}
+	}
+	sort.Strings(left)
+	return left, nil
 }

@@ -277,3 +277,60 @@ func TestVerifyVaults(t *testing.T) {
 		t.Errorf("new vault: %v", f)
 	}
 }
+
+func TestVetExistingVaultNeedsTheFlag(t *testing.T) {
+	v := azmap.Vault{ID: rg + "/providers/Microsoft.KeyVault/vaults/v", Existing: true}
+	res := azmap.Result{Vaults: []azmap.Vault{v}}
+	if _, problems, _ := Vet(context.Background(), defs(), res, opts()); len(problems) != 1 {
+		t.Errorf("without the flag: %v", problems)
+	}
+	o := opts()
+	o.AllowVaultWrites = true
+	if _, problems, err := Vet(context.Background(), defs(), res, o); len(problems) != 0 || err != nil {
+		t.Errorf("with the flag: %v %v", problems, err)
+	}
+}
+
+func TestVetRefusesSoftDeletedVaultInGroup(t *testing.T) {
+	res := azmap.Result{Checks: []azmap.Check{{Type: "Microsoft.KeyVault/vaults", Scope: rg}}}
+	list := "/subscriptions/" + sub + "/providers/Microsoft.KeyVault/deletedVaults"
+	f := defs()
+	f.get[list] = `{"value":[{"properties":{"vaultId":"` + rg + `/providers/Microsoft.KeyVault/vaults/old"}}]}`
+	if _, problems, _ := Vet(context.Background(), f, res, opts()); len(problems) != 1 {
+		t.Errorf("deleted vault in the group: %v", problems)
+	}
+	f.get[list] = `{"value":[{"properties":{"vaultId":"/subscriptions/` + sub + `/resourceGroups/other/providers/Microsoft.KeyVault/vaults/old"}}]}`
+	if chk, problems, err := Vet(context.Background(), f, res, opts()); len(problems) != 0 || err != nil || len(chk.Groups["microsoft.keyvault/vaults"]) != 1 {
+		t.Errorf("deleted vault elsewhere: %v %v", problems, err)
+	}
+	delete(f.get, list)
+	if _, _, err := Vet(context.Background(), f, res, opts()); err == nil {
+		t.Error("an unreadable deleted-vault list must stop the run")
+	}
+}
+
+func TestVerifySettingsAndNewResources(t *testing.T) {
+	id := rg + "/providers/Microsoft.Storage/storageAccounts/s"
+	k := strings.ToLower(id)
+	chk := &Checked{Accounts: []azmap.Account{{ID: id, Settings: map[string]string{"allowSharedKeyAccess": "false"}}}}
+	with := func(set map[string]string, ids ...string) *Snapshot {
+		s := snap()
+		s.Accounts = map[string]map[string]string{k: set}
+		s.InGroups = map[string]map[string]bool{"g": {}}
+		for _, i := range ids {
+			s.InGroups["g"][strings.ToLower(i)] = true
+		}
+		return s
+	}
+	before := with(map[string]string{"allowSharedKeyAccess": "true", "publicNetworkAccess": "Disabled"})
+	if f := Verify(before, with(map[string]string{"allowSharedKeyAccess": "false", "publicNetworkAccess": "Disabled"}, id), chk, nil, opts()); len(f) != 0 {
+		t.Errorf("planned setting: %v", f)
+	}
+	if f := Verify(before, with(map[string]string{"allowSharedKeyAccess": "false", "publicNetworkAccess": "Enabled"}), chk, nil, opts()); len(f) != 1 {
+		t.Errorf("unplanned setting: %v", f)
+	}
+	other := rg + "/providers/Microsoft.Storage/storageAccounts/x"
+	if f := Verify(before, with(map[string]string{"allowSharedKeyAccess": "false", "publicNetworkAccess": "Disabled"}, id, other), chk, nil, opts()); len(f) != 1 || !strings.Contains(f[0], "new resource") {
+		t.Errorf("unplanned resource: %v", f)
+	}
+}

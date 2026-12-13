@@ -36,6 +36,7 @@ func cmdExecAzure(args []string) error {
 	githubOIDC := fs.Bool("github-oidc", false, "sign in as the apply identity with a GitHub Actions OIDC token")
 	dryRun := fs.Bool("dry-run", false, "print the role assignments and stop")
 	wait := fs.Duration("wait", 10*time.Minute, "how long to wait for role assignments to take effect")
+	allowVaultWrites := fs.Bool("allow-key-vault-writes", false, "let the plan write existing Key Vaults (properties or access policies); during the run the apply identity could reach their secrets")
 	allowPrivileged := fs.Bool("allow-privileged-role-assignments", false, "let the plan assign roles that can change access control (Owner, User Access Administrator, Role Based Access Control Administrator, or any role allowing a Microsoft.Authorization write)")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -154,7 +155,7 @@ func cmdExecAzure(args []string) error {
 	if err := granter.Check(ctx, res.Checks); err != nil {
 		return fmt.Errorf("refusing to grant:\n%w", err)
 	}
-	opts := azsens.Options{Subscription: *sub, ApplyPrincipal: principal, ApplyClientID: *clientID, AllowPrivileged: *allowPrivileged}
+	opts := azsens.Options{Subscription: *sub, ApplyPrincipal: principal, ApplyClientID: *clientID, AllowPrivileged: *allowPrivileged, AllowVaultWrites: *allowVaultWrites}
 	chk, problems, err := azsens.Vet(ctx, granter, res, opts)
 	if err != nil {
 		return err
@@ -171,17 +172,33 @@ func cmdExecAzure(args []string) error {
 		waitFor[c.Scope] = append(waitFor[c.Scope], c.Actions...)
 	}
 
+	// Read access before anything is granted, so nothing done with the
+	// grants can be taken for how things were.
+	sensitive := len(chk.RoleAssignments) > 0 || len(chk.Vaults) > 0 || len(chk.Accounts) > 0 || len(chk.Groups) > 0
+	var before *azsens.Snapshot
+	if sensitive {
+		if before, err = azsens.Take(ctx, granter, chk); err != nil {
+			return fmt.Errorf("reading access before the apply: %w", err)
+		}
+	}
+
 	runID := newRunID(fmt.Sprint(scopes, chk.Conditionals))
 	fmt.Fprintf(os.Stderr, "asplanned: granting %d scopes to the apply identity\n", len(waitFor))
 	grants, err := granter.Grant(ctx, runID, principal, scopes, chk.Conditionals, time.Now().Add(*wait+12*time.Hour))
-	defer func() {
+	revoked := false
+	revoke := func() {
+		if revoked {
+			return
+		}
+		revoked = true
 		// Fresh context: clean up even after Ctrl-C.
 		if rerr := granter.Revoke(context.Background(), grants); rerr != nil {
 			fmt.Fprintf(os.Stderr, "asplanned: removing role assignments: %v\n", rerr)
 		} else {
 			fmt.Fprintf(os.Stderr, "asplanned: removed %d role assignments and %d roles\n", len(grants.Assignments), len(grants.Roles))
 		}
-	}()
+	}
+	defer revoke()
 	if err != nil {
 		return err
 	}
@@ -189,13 +206,6 @@ func cmdExecAzure(args []string) error {
 	start := time.Now()
 	if err := azrun.WaitEffective(ctx, azrun.New(applyCred), waitFor, *wait); err != nil {
 		return err
-	}
-	sensitive := len(chk.RoleAssignments) > 0 || len(chk.Vaults) > 0
-	var before *azsens.Snapshot
-	if sensitive {
-		if before, err = azsens.Take(ctx, granter, chk); err != nil {
-			return fmt.Errorf("reading access before the apply: %w", err)
-		}
 	}
 	fmt.Fprintf(os.Stderr, "asplanned: in effect after %s; running %q as the apply identity\n", time.Since(start).Round(time.Second), strings.Join(cmdArgs, " "))
 	childEnv = append(childEnv,
@@ -207,8 +217,15 @@ func cmdExecAzure(args []string) error {
 	runErr := runner.Run(cmdArgs, "", nil, childEnv...)
 
 	// Check, as the granter, that the run changed no access the plan
-	// didn't contain. Fresh context: check even after Ctrl-C.
+	// didn't contain. First take the grants away and wait until Azure no
+	// longer honours them, so nothing left running as the apply identity
+	// can change anything after the check. Fresh context: check even
+	// after Ctrl-C.
 	var findings []string
+	revoke()
+	if err := azrun.WaitGone(context.Background(), azrun.New(applyCred), waitFor, *wait); err != nil {
+		findings = append(findings, "the apply identity may still hold the run's permissions: "+err.Error())
+	}
 	if sensitive {
 		after, err := azsens.Take(context.Background(), granter, chk)
 		if err != nil {
@@ -248,6 +265,13 @@ func printAzureSensitive(res azmap.Result) {
 	}
 	for _, v := range res.Vaults {
 		fmt.Fprintf(os.Stderr, "  key vault %s: %d access policies set, %d removed by the plan; checked after the apply\n", v.ID, len(v.Allowed), len(v.Removable))
+	}
+	for _, g := range res.Grants {
+		for _, a := range g.Actions {
+			if a == azmap.AssignIdentity {
+				fmt.Fprintf(os.Stderr, "  managed identity %s: any resource this run can write could be made to run as it\n", g.Scope)
+			}
+		}
 	}
 }
 
