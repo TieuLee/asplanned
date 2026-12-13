@@ -1,0 +1,201 @@
+# Runs public Terraform modules through asplanned against real AWS and Azure
+# accounts and reports which resource types and actions fail. See
+# docs/coverage.md for the identities it needs and how they are limited.
+#
+# Security:
+# - Only manual dispatch and a weekly schedule. Never pull_request,
+#   pull_request_target or workflow_run, so code from forks and pull requests
+#   never runs here.
+# - Each job runs only on main of geek0ps/asplanned, in the protected
+#   `coverage` environment (deployment branches: main only; required reviewers
+#   recommended). Cloud identities trust only that environment's OIDC subject.
+# - No long-lived secrets: OIDC only. Identity IDs are environment variables.
+# - Terraform and the providers run as a separate OS user (tfrun), so they
+#   can't read this job's environment (the OIDC request token) from /proc,
+#   and the cloud instance metadata endpoints are blocked for that user.
+# - Only the redacted report is uploaded, never logs or state.
+name: coverage
+on:
+  workflow_dispatch:
+    inputs:
+      cloud:
+        description: Which clouds to test
+        type: choice
+        options: [all, aws, azure]
+        default: all
+      scenarios:
+        description: Space-separated scenario names (empty for all free scenarios)
+        type: string
+        default: ""
+  schedule:
+    - cron: "17 4 * * 1" # Mondays 04:17 UTC
+
+permissions: {}
+
+concurrency:
+  group: coverage
+  cancel-in-progress: false
+
+jobs:
+  aws:
+    if: >-
+      github.repository == 'geek0ps/asplanned' && github.ref == 'refs/heads/main' &&
+      (github.event_name == 'schedule' || inputs.cloud == 'all' || inputs.cloud == 'aws')
+    runs-on: ubuntu-24.04
+    environment: coverage
+    timeout-minutes: 180
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      SCENARIOS: ${{ inputs.scenarios }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - uses: opentofu/setup-opentofu@a1320f892987e89d278cc92dc5adc984fb93aca4 # v2.0.2
+        with:
+          tofu_version: 1.13.11
+          tofu_wrapper: false
+      - name: Mask IDs in the logs
+        env:
+          IDS: ${{ vars.COVERAGE_AWS_ACCOUNT_ID }}
+        run: tests/coverage/ci-setup.sh mask "$IDS"
+      - name: Validate inputs
+        run: tests/coverage/ci-setup.sh validate "$SCENARIOS"
+      - name: Create the tfrun user and block metadata endpoints for it
+        run: tests/coverage/ci-setup.sh user
+      # Read-only credentials for terraform plan, the leftover check and
+      # decoding authorization messages. The apply role is assumed later by
+      # asplanned itself, with its own OIDC token.
+      - uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        with:
+          role-to-assume: ${{ vars.COVERAGE_AWS_READER_ROLE }}
+          role-session-name: asplanned-coverage-reader
+          role-duration-seconds: 3600
+          aws-region: eu-west-1
+          mask-aws-account-id: true
+      - name: Run AWS scenarios
+        env:
+          APPLY_ROLE: ${{ vars.COVERAGE_AWS_APPLY_ROLE }}
+          BOUNDARY: ${{ vars.COVERAGE_AWS_BOUNDARY }}
+          ACCOUNT: ${{ vars.COVERAGE_AWS_ACCOUNT_ID }}
+        run: |
+          set -f # SCENARIOS was validated above; split it on spaces, no globbing
+          # shellcheck disable=SC2086
+          tests/coverage/run.sh --cloud aws --run-as tfrun --tf tofu \
+            --out /srv/coverage/out --aws-role "$APPLY_ROLE" --aws-oidc --aws-region eu-west-1 \
+            --aws-boundary "$BOUNDARY" --expect-aws-account "$ACCOUNT" \
+            --no-cleanup-fallback -- $SCENARIOS
+      - name: Summary
+        if: always()
+        run: tests/coverage/ci-setup.sh summary /srv/coverage/out
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: coverage-aws
+          path: |
+            /srv/coverage/out/report.md
+            /srv/coverage/out/report.json
+          if-no-files-found: ignore
+          retention-days: 30
+
+  azure:
+    if: >-
+      github.repository == 'geek0ps/asplanned' && github.ref == 'refs/heads/main' &&
+      (github.event_name == 'schedule' || inputs.cloud == 'all' || inputs.cloud == 'azure')
+    runs-on: ubuntu-24.04
+    environment: coverage
+    timeout-minutes: 120
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      SCENARIOS: ${{ inputs.scenarios }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - uses: opentofu/setup-opentofu@a1320f892987e89d278cc92dc5adc984fb93aca4 # v2.0.2
+        with:
+          tofu_version: 1.13.11
+          tofu_wrapper: false
+      - name: Mask IDs in the logs
+        env:
+          IDS: >-
+            ${{ vars.COVERAGE_AZURE_TENANT_ID }} ${{ vars.COVERAGE_AZURE_SUBSCRIPTION_ID }}
+            ${{ vars.COVERAGE_AZURE_READER_CLIENT_ID }} ${{ vars.COVERAGE_AZURE_GRANTER_CLIENT_ID }}
+            ${{ vars.COVERAGE_AZURE_APPLY_CLIENT_ID }}
+        run: tests/coverage/ci-setup.sh mask "$IDS"
+      - name: Validate inputs
+        run: tests/coverage/ci-setup.sh validate "$SCENARIOS"
+      - name: Create the tfrun user and block metadata endpoints for it
+        run: tests/coverage/ci-setup.sh user
+      - name: Separate Azure CLI logins
+        # Sets READER_DIR and GRANTER_DIR for the later steps.
+        run: tests/coverage/ci-setup.sh azdirs "$RUNNER_TEMP/az-reader" "$RUNNER_TEMP/az-granter"
+      # Reader: Reader on the coverage subscription, for terraform plan. tfrun
+      # gets a copy of its login. Its own audience, so the GitHub token that
+      # copy holds can't be exchanged for the apply identity or the granter.
+      - uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        env:
+          AZURE_CONFIG_DIR: ${{ env.READER_DIR }}
+        with:
+          client-id: ${{ vars.COVERAGE_AZURE_READER_CLIENT_ID }}
+          tenant-id: ${{ vars.COVERAGE_AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.COVERAGE_AZURE_SUBSCRIPTION_ID }}
+          audience: api://asplanned-coverage-reader
+      # Granter: creates the temporary roles. A different audience from the
+      # apply identity's, so a token for one can't be used for the other.
+      # Its login stays readable by this user only.
+      - uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        env:
+          AZURE_CONFIG_DIR: ${{ env.GRANTER_DIR }}
+        with:
+          client-id: ${{ vars.COVERAGE_AZURE_GRANTER_CLIENT_ID }}
+          tenant-id: ${{ vars.COVERAGE_AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.COVERAGE_AZURE_SUBSCRIPTION_ID }}
+          audience: api://asplanned-coverage-granter
+      - name: Share the reader login with tfrun
+        run: tests/coverage/ci-setup.sh share "$READER_DIR" /srv/coverage/az-reader
+      - name: Run Azure scenarios
+        env:
+          AZURE_CONFIG_DIR: ${{ env.GRANTER_DIR }}
+          APPLY_CLIENT_ID: ${{ vars.COVERAGE_AZURE_APPLY_CLIENT_ID }}
+          TENANT_ID: ${{ vars.COVERAGE_AZURE_TENANT_ID }}
+          SUBSCRIPTION_ID: ${{ vars.COVERAGE_AZURE_SUBSCRIPTION_ID }}
+        run: |
+          set -f # SCENARIOS was validated above; split it on spaces, no globbing
+          # shellcheck disable=SC2086
+          tests/coverage/run.sh --cloud azure --run-as tfrun --tf tofu \
+            --out /srv/coverage/out --azure-oidc \
+            --azure-client-id "$APPLY_CLIENT_ID" --azure-tenant-id "$TENANT_ID" --azure-subscription "$SUBSCRIPTION_ID" \
+            --plan-azure-config-dir /srv/coverage/az-reader --no-cleanup-fallback \
+            --expect-azure-subscription "$SUBSCRIPTION_ID" \
+            -- $SCENARIOS
+      - name: Summary
+        if: always()
+        run: tests/coverage/ci-setup.sh summary /srv/coverage/out
+      - name: Sign out
+        if: always()
+        run: |
+          AZURE_CONFIG_DIR="$GRANTER_DIR" az logout || true
+          AZURE_CONFIG_DIR="$READER_DIR" az logout || true
+          sudo rm -rf "$GRANTER_DIR" "$READER_DIR" /srv/coverage/az-reader
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: coverage-azure
+          path: |
+            /srv/coverage/out/report.md
+            /srv/coverage/out/report.json
+          if-no-files-found: ignore
+          retention-days: 30
