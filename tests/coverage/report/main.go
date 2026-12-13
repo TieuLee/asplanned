@@ -42,7 +42,7 @@ type Report struct {
 }
 
 // stageOrder sorts stages in the order run.sh runs them.
-var stageOrder = []string{"rg-plan", "rg-apply", "plan-apply", "apply", "plan-update", "update", "plan-destroy", "destroy", "cleanup", "rg-plan-destroy", "rg-destroy", "rg-cleanup"}
+var stageOrder = []string{"init", "rg-plan", "rg-apply", "plan-apply", "apply", "plan-update", "update", "plan-destroy", "destroy", "cleanup", "rg-plan-destroy", "rg-destroy", "rg-cleanup"}
 
 func stageRank(s string) int {
 	for i, n := range stageOrder {

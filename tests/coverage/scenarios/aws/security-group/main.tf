@@ -17,7 +17,15 @@ module "sg" {
   description = "asplanned coverage test"
   vpc_id      = aws_vpc.this.id
 
-  ingress_cidr_blocks = ["10.43.0.0/16"]
-  ingress_rules       = local.updated ? ["https-443-tcp", "http-80-tcp"] : ["https-443-tcp"]
-  egress_rules        = ["all-all"]
+  ingress_rules = merge(
+    {
+      https = { from_port = 443, to_port = 443, ip_protocol = "tcp", cidr_ipv4 = "10.43.0.0/16", description = "HTTPS from the VPC" }
+    },
+    local.updated ? {
+      http = { from_port = 80, to_port = 80, ip_protocol = "tcp", cidr_ipv4 = "10.43.0.0/16", description = "HTTP from the VPC" }
+    } : {}
+  )
+  egress_rules = {
+    all = { ip_protocol = "-1", cidr_ipv4 = "0.0.0.0/0", description = "All outbound" }
+  }
 }

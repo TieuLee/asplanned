@@ -11,7 +11,6 @@ module "ecr" {
   repository_name                 = "${var.prefix}-repo"
   repository_image_tag_mutability = local.updated ? "IMMUTABLE" : "MUTABLE"
   repository_force_delete         = true
-  create_repository_policy        = false
 
   repository_lifecycle_policy = jsonencode({
     rules = [{

@@ -309,8 +309,9 @@ lifecycle() {
   local dir="$out/work/$c/$wname" res="$out/results/$c/$wname"
   log "$c/$wname"
   if ! prepare "$c" "$name" "$wname"; then rmwork "$dir/.terraform"; return; fi
-  local applied=0
+  local applied=0 attempted=0
   if tfplan "$dir" "$res" plan-apply "$c" -out=apply.tfplan; then
+    attempted=1
     $run "$dir" "$res" apply apply.tfplan && applied=1
     if [ $applied = 1 ] && [[ "$name" != _rg ]]; then
       set_stage "$c" "$wname" update || true
@@ -319,6 +320,11 @@ lifecycle() {
     fi
   fi
   # Destroy whatever exists, even after a failed apply.
+  if [ $attempted = 0 ]; then
+    log "  nothing was applied"
+    rmwork "$dir/.terraform"
+    return
+  fi
   local destroyed=0
   if tfplan "$dir" "$res" plan-destroy "$c" -destroy -out=destroy.tfplan; then
     if [ "$(jq -rs '[.[] | select(.type == "change_summary") | .changes.remove] | last // 0' "$res/plan-destroy.jsonl" 2>/dev/null)" = 0 ]; then
@@ -349,7 +355,7 @@ cleanup() { # cleanup CLOUD DIR RES NAME
     [ ${#u[@]} = 3 ] || { echo 1 > "$res/cleanup.exit"; return 1; }
     stage "$dir" "$res" cleanup with_env "${u[@]}" "AWS_REGION=$aws_region" "AWS_DEFAULT_REGION=$aws_region" \
       "AWS_CONFIG_FILE=/dev/null" "AWS_SHARED_CREDENTIALS_FILE=/dev/null" "AWS_EC2_METADATA_DISABLED=true" -- \
-      "$wrapper" destroy -json -auto-approve -input=false -lock=false -var-file=coverage.tfvars.json
+      "$wrapper" destroy -json -auto-approve -input=false -lock=false -var-file="$vars/$c/$(basename "$dir").tfvars.json"
   elif [ "$name" = _rg ]; then
     # The granter's login (or the cleanup identity in CI) deletes the group.
     stage "$dir" "$res" cleanup az group delete --subscription "$az_sub" --name "$prefix-rg" --yes
@@ -431,4 +437,5 @@ with_env ${plan_aws[@]+"${plan_aws[@]}"} -- "$out/bin/coverage-report" $([ $want
 log "report: $out/report.md"
 [ $left = 0 ] || exit 4
 }
-main "$@"
+# One line, so bash parses it whole and exits before reading past it.
+main "$@"; exit $?

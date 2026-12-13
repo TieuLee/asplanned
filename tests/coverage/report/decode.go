@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strings"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/config"
@@ -57,8 +58,10 @@ func decodeAWS(ctx context.Context, fs []Finding) error {
 }
 
 func applyDecoded(f *Finding, d decodedMessage) {
-	if d.Context.Action != "" {
-		f.Action = d.Context.Action
+	// The decoded action can lack the service prefix (CreateTags); keep the
+	// one from the message then.
+	if a := d.Context.Action; a != "" && (strings.Contains(a, ":") || f.Action == "") {
+		f.Action = a
 	}
 	if d.Context.Resource != "" {
 		f.Scope = Redact(d.Context.Resource)
