@@ -65,6 +65,12 @@ type Result struct {
 	Groups   []string        // resource group IDs the run touches (reads are granted there)
 	Tiers    map[string]Tier // address -> tier (the loosest of its operations)
 	Problems []Problem
+
+	// Sensitive types (sensitive.go): what asplanned must check with
+	// Azure before and after the run.
+	RoleAssignments []RoleAssignment
+	Exclusive       []Exclusive
+	Vaults          []Vault
 }
 
 // IsAzure reports whether a provider address is the azurerm provider.
@@ -117,10 +123,11 @@ func init() {
 func Supported() []string {
 	var s []string
 	for k, t := range table.Types {
-		if t.No == "" {
+		if _, hand := sensitive[k]; t.No == "" && !hand {
 			s = append(s, k)
 		}
 	}
+	s = append(s, SensitiveTypes()...)
 	sort.Strings(s)
 	return s
 }
@@ -129,10 +136,11 @@ func Supported() []string {
 func Unsupported() map[string]string {
 	out := map[string]string{}
 	for k, t := range table.Types {
-		if t.No != "" {
+		if _, hand := sensitive[k]; t.No != "" && !hand {
 			out[k] = t.No
 		}
 	}
+	out["azurerm_role_definition"] = "Azure can't limit roleDefinitions/write to the planned actions, and a changed role changes every assignment of it"
 	return out
 }
 
@@ -163,8 +171,8 @@ func (c ctx) derive(m tfplan.ResourceChange, attr string) (string, bool) {
 	if attr != "id" || !IsAzure(m.ProviderName) {
 		return "", false
 	}
-	ty, ok := table.Types[m.Type]
-	if !ok || ty.No != "" {
+	ty, ok := idType(m.Type)
+	if !ok {
 		return "", false
 	}
 	id, err := ctx{c.p, m, tfplan.OpCreate, c.t}.build(ty)
@@ -386,8 +394,42 @@ func Map(p *tfplan.Plan, t Target) Result {
 		}
 	}
 
+	m := &mapper{p: p, t: t, res: &res, created: created, groups: groups, vaults: map[string]*Vault{},
+		add: add, problem: problem, setTier: setTier, scopeFor: scopeFor}
+	// refs grants what a resource's links to other resources need.
+	m.refs = func(rc tfplan.ResourceChange, a armID) {
+		for _, ref := range refs(p, rc, byAddr) {
+			r, ok := parseID(ref)
+			if !ok || strings.EqualFold(r.String(), a.String()) || strings.HasPrefix(strings.ToLower(a.String()), strings.ToLower(r.String())+"/") {
+				continue // not a resource, or this resource or one it is in
+			}
+			if strings.EqualFold(r.Type(), identityType) && !strings.EqualFold(a.Type(), identityType) {
+				m.identityUse(rc.Address, r)
+				continue
+			}
+			if !strings.EqualFold(r.sub, t.Subscription) {
+				continue // not granted: Azure refuses the link if it needs one
+			}
+			j := table.Joins[strings.ToLower(r.Type())]
+			if len(j) == 0 {
+				continue
+			}
+			s, tr := scopeFor(r)
+			add(rc.Address, s.String(), j...)
+			if tr != TierExact {
+				setTier(rc.Address, TierGroup)
+			}
+		}
+	}
+
 	for _, rc := range p.ResourceChanges {
 		if !rc.IsManaged() || !IsAzure(rc.ProviderName) {
+			continue
+		}
+		if h, ok := sensitive[rc.Type]; ok {
+			if len(rc.Change.Ops()) > 0 {
+				h(m, rc)
+			}
 			continue
 		}
 		ty, ok := table.Types[rc.Type]
@@ -465,31 +507,13 @@ func Map(p *tfplan.Plan, t Target) Result {
 			if op == tfplan.OpDelete {
 				continue
 			}
-			// Links: the resource refers to other resources by ID.
-			for _, ref := range refs(p, rc, byAddr) {
-				r, ok := parseID(ref)
-				if !ok || strings.EqualFold(r.String(), a.String()) || strings.HasPrefix(strings.ToLower(a.String()), strings.ToLower(r.String())+"/") {
-					continue // not a resource, or this resource or one it is in
-				}
-				if strings.EqualFold(r.Type(), identityType) && !strings.EqualFold(ty.ARM, identityType) {
-					problem(rc.Address, "uses the managed identity %s; attaching an identity needs %s/assign/action, which asplanned doesn't grant yet", ref, identityType)
-					continue
-				}
-				if !strings.EqualFold(r.sub, t.Subscription) {
-					continue // not granted: Azure refuses the link if it needs one
-				}
-				j := table.Joins[strings.ToLower(r.Type())]
-				if len(j) == 0 {
-					continue
-				}
-				s, tr := scopeFor(r)
-				add(rc.Address, s.String(), j...)
-				if tr != TierExact {
-					setTier(rc.Address, TierGroup)
-				}
-			}
+			m.refs(rc, a)
 		}
 	}
+	for _, v := range m.vaults {
+		res.Vaults = append(res.Vaults, *v)
+	}
+	sort.Slice(res.Vaults, func(i, j int) bool { return res.Vaults[i].ID < res.Vaults[j].ID })
 	for g := range groups {
 		if creatingGroups[strings.ToLower(g)] {
 			res.Problems = append(res.Problems, Problem{g, "this plan creates the resource group and resources in it; asplanned can only grant on a resource group that already exists, so apply the resource group first"})
@@ -511,8 +535,8 @@ func createdIDs(p *tfplan.Plan, t Target) (map[string]bool, map[string]string) {
 		if !rc.IsManaged() || !IsAzure(rc.ProviderName) {
 			continue
 		}
-		ty, ok := table.Types[rc.Type]
-		if !ok || ty.No != "" || ty.Writes {
+		ty, ok := idType(rc.Type)
+		if !ok || ty.Writes {
 			continue
 		}
 		for _, op := range rc.Change.Ops() {

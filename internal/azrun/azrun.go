@@ -74,11 +74,15 @@ func (c *Client) once(ctx context.Context, method, path string, body, out any) (
 		}
 		r = bytes.NewReader(b)
 	}
-	sep := "?"
-	if strings.Contains(path, "?") {
-		sep = "&"
+	url := Endpoint + path
+	if !strings.Contains(path, "api-version=") {
+		sep := "?"
+		if strings.Contains(path, "?") {
+			sep = "&"
+		}
+		url += sep + "api-version=" + apiVersion
 	}
-	req, err := http.NewRequestWithContext(ctx, method, Endpoint+path+sep+"api-version="+apiVersion, r)
+	req, err := http.NewRequestWithContext(ctx, method, url, r)
 	if err != nil {
 		return 0, err
 	}
@@ -157,7 +161,18 @@ type roleAssignment struct {
 		PrincipalID      string `json:"principalId"`
 		PrincipalType    string `json:"principalType,omitempty"`
 		Scope            string `json:"scope,omitempty"`
+		Condition        string `json:"condition,omitempty"`
+		ConditionVersion string `json:"conditionVersion,omitempty"`
 	} `json:"properties"`
+}
+
+// Conditional is a grant whose role assignment carries an Azure ABAC
+// condition. It always gets a role of its own: a condition applies to the
+// whole assignment.
+type Conditional struct {
+	Scope     string
+	Actions   []string
+	Condition string
 }
 
 // Grants is what one run created: role assignments and the custom roles
@@ -209,19 +224,35 @@ func Merge(gs []azmap.Grant, groups []string, subscription string) map[string][]
 // Grant creates one custom role per scope, assignable only there, and
 // assigns it to principal. Roles are named asplanned-RUNID-N and their
 // description says when they expire, so a later run can remove leftovers.
-func (c *Client) Grant(ctx context.Context, runID, principal string, scopes map[string][]string, expires time.Time) (*Grants, error) {
+func (c *Client) Grant(ctx context.Context, runID, principal string, scopes map[string][]string, conds []Conditional, expires time.Time) (*Grants, error) {
 	g := &Grants{scopes: scopes}
 	keys := make([]string, 0, len(scopes))
 	for k := range scopes {
 		keys = append(keys, k)
 	}
 	sort.Strings(keys)
-	for i, scope := range keys {
+	type role struct {
+		scope     string
+		actions   []string
+		condition string
+	}
+	var roles []role
+	for _, k := range keys {
+		roles = append(roles, role{k, scopes[k], ""})
+	}
+	for _, cg := range conds {
+		if cg.Condition == "" {
+			return g, fmt.Errorf("conditional grant at %s has no condition", cg.Scope)
+		}
+		roles = append(roles, role{cg.Scope, cg.Actions, cg.Condition})
+	}
+	for i, r := range roles {
+		scope := r.scope
 		var rd roleDefinition
 		rd.Properties.RoleName = fmt.Sprintf("%s%s-%d", RolePrefix, runID, i)
 		rd.Properties.Description = "Temporary role for one asplanned run; expires " + expires.UTC().Format(time.RFC3339)
 		rd.Properties.Type = "CustomRole"
-		rd.Properties.Permissions = []permission{{Actions: scopes[scope], NotActions: []string{}}}
+		rd.Properties.Permissions = []permission{{Actions: r.actions, NotActions: []string{}}}
 		rd.Properties.AssignableScopes = []string{scope}
 		rdID := scope + "/providers/Microsoft.Authorization/roleDefinitions/" + newGUID()
 		// Record IDs before creating them: a request that fails on the way
@@ -235,6 +266,10 @@ func (c *Client) Grant(ctx context.Context, runID, principal string, scopes map[
 		ra.Properties.RoleDefinitionID = "/subscriptions/" + subscriptionOf(scope) + "/providers/Microsoft.Authorization/roleDefinitions/" + rdID[strings.LastIndex(rdID, "/")+1:]
 		ra.Properties.PrincipalID = principal
 		ra.Properties.PrincipalType = "ServicePrincipal"
+		if r.condition != "" {
+			ra.Properties.Condition = r.condition
+			ra.Properties.ConditionVersion = "2.0"
+		}
 		raID := scope + "/providers/Microsoft.Authorization/roleAssignments/" + newGUID()
 		g.Assignments = append(g.Assignments, raID)
 		// A new role definition can take a few seconds to be usable.
@@ -451,4 +486,52 @@ func (c *Client) CleanExpired(ctx context.Context, subscription string, now time
 		n++
 	}
 	return n, nil
+}
+
+// Get reads an ARM path with the granter's identity. path may carry its own
+// api-version.
+func (c *Client) Get(ctx context.Context, path string, out any) (int, error) {
+	return c.do(ctx, http.MethodGet, path, nil, out)
+}
+
+// ErrNotFound: the scope doesn't exist.
+var ErrNotFound = errors.New("NotFound")
+
+// Assignment is a role assignment as Azure reports it.
+type Assignment struct {
+	ID, Scope, RoleDefinitionID, PrincipalID, PrincipalType, Condition, ConditionVersion string
+}
+
+// Assignments lists the role assignments at, above and below a scope.
+func (c *Client) Assignments(ctx context.Context, scope string) ([]Assignment, error) {
+	var out []Assignment
+	path := scope + "/providers/Microsoft.Authorization/roleAssignments"
+	for path != "" {
+		var page struct {
+			Value    []roleAssignment `json:"value"`
+			NextLink string           `json:"nextLink"`
+		}
+		code, err := c.do(ctx, http.MethodGet, path, nil, &page)
+		if err != nil {
+			return nil, err
+		}
+		if code == http.StatusNotFound {
+			return nil, ErrNotFound
+		}
+		for _, a := range page.Value {
+			out = append(out, Assignment{ID: a.ID, Scope: a.Properties.Scope, RoleDefinitionID: a.Properties.RoleDefinitionID,
+				PrincipalID: a.Properties.PrincipalID, PrincipalType: a.Properties.PrincipalType,
+				Condition: a.Properties.Condition, ConditionVersion: a.Properties.ConditionVersion})
+		}
+		path = ""
+		if page.NextLink != "" {
+			// Only follow links back to Resource Manager.
+			rest, ok := strings.CutPrefix(page.NextLink, Endpoint)
+			if !ok || !strings.HasPrefix(rest, "/") {
+				return nil, fmt.Errorf("unexpected nextLink %q", page.NextLink)
+			}
+			path = rest
+		}
+	}
+	return out, nil
 }

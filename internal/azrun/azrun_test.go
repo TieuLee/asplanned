@@ -75,7 +75,7 @@ func TestRevokeRemovesWhatFailedToConfirm(t *testing.T) {
 	Endpoint = srv.URL
 	defer func() { Endpoint = old }()
 	c := New(fakeCred{})
-	g, err := c.Grant(context.Background(), "run", "p", map[string][]string{"/subscriptions/s/resourceGroups/g": {"*/read"}}, time.Now())
+	g, err := c.Grant(context.Background(), "run", "p", map[string][]string{"/subscriptions/s/resourceGroups/g": {"*/read"}}, nil, time.Now())
 	if err == nil {
 		t.Fatal("want an error")
 	}

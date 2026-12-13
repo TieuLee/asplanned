@@ -168,7 +168,9 @@ func TestHandMappedTypes(t *testing.T) {
 
 func TestSensitiveTypesFailClosed(t *testing.T) {
 	for _, typ := range []string{
-		"azurerm_role_assignment", "azurerm_role_definition", "azurerm_key_vault", "azurerm_key_vault_access_policy",
+		// Sensitive types mapped by hand (sensitive.go) still refuse a plan
+		// that lacks what they need; azurerm_key_vault is tested there.
+		"azurerm_role_assignment", "azurerm_role_definition", "azurerm_key_vault_access_policy",
 		"azurerm_key_vault_secret", "azurerm_federated_identity_credential", "azurerm_storage_account",
 		"azurerm_storage_container", "azurerm_management_lock", "azurerm_resource_group_policy_assignment",
 		"azurerm_cosmosdb_sql_role_assignment", "azurerm_resource_group_template_deployment",
@@ -279,14 +281,18 @@ func TestNamesCantChangeThePath(t *testing.T) {
 	}
 }
 
-func TestManagedIdentityReferenceFailsClosed(t *testing.T) {
+func TestManagedIdentityUseIsExact(t *testing.T) {
 	uai := rg + "/providers/Microsoft.ManagedIdentity/userAssignedIdentities/i"
 	p := plan(t, rc("azurerm_data_factory", "azurerm_data_factory.r", []string{"create"}, nil,
 		map[string]any{"name": "r", "resource_group_name": "app",
 			"identity": []any{map[string]any{"type": "UserAssigned", "identity_ids": []any{uai}}}}))
 	r := Map(p, Target{sub})
-	if len(r.Problems) != 1 || !strings.Contains(r.Problems[0].Reason, "assign/action") {
-		t.Errorf("got %v", r.Problems)
+	if len(r.Problems) != 0 {
+		t.Fatal(r.Problems)
+	}
+	want := `{"Scope":"` + uai + `","Actions":["Microsoft.ManagedIdentity/userAssignedIdentities/assign/action"]}`
+	if g := grants(r); !strings.Contains(g, want) {
+		t.Errorf("missing %s in %s", want, g)
 	}
 }
 

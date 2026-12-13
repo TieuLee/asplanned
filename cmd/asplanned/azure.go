@@ -16,6 +16,7 @@ import (
 
 	"github.com/geek0ps/asplanned/internal/azmap"
 	"github.com/geek0ps/asplanned/internal/azrun"
+	"github.com/geek0ps/asplanned/internal/azsens"
 	"github.com/geek0ps/asplanned/internal/runner"
 	"github.com/geek0ps/asplanned/internal/tfplan"
 )
@@ -34,6 +35,7 @@ func cmdExecAzure(args []string) error {
 	githubOIDC := fs.Bool("github-oidc", false, "sign in as the apply identity with a GitHub Actions OIDC token")
 	dryRun := fs.Bool("dry-run", false, "print the role assignments and stop")
 	wait := fs.Duration("wait", 10*time.Minute, "how long to wait for role assignments to take effect")
+	allowPrivileged := fs.Bool("allow-privileged-role-assignments", false, "let the plan assign roles that can change access control (Owner, User Access Administrator, Role Based Access Control Administrator, or any role allowing a Microsoft.Authorization write)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -74,6 +76,7 @@ func cmdExecAzure(args []string) error {
 		return errors.New(b.String())
 	}
 	printAzureTiers(res)
+	printAzureSensitive(res)
 	scopes := azrun.Merge(res.Grants, res.Groups, *sub)
 	keys := make([]string, 0, len(scopes))
 	for k := range scopes {
@@ -140,9 +143,26 @@ func cmdExecAzure(args []string) error {
 		return fmt.Errorf("the apply identity already has %d role assignments in the subscription; asplanned needs one with none (another run may be in progress):\n  %s", len(standing), strings.Join(standing, "\n  "))
 	}
 
-	runID := newRunID(fmt.Sprint(scopes))
-	fmt.Fprintf(os.Stderr, "asplanned: granting %d scopes to the apply identity\n", len(scopes))
-	grants, err := granter.Grant(ctx, runID, principal, scopes, time.Now().Add(*wait+12*time.Hour))
+	opts := azsens.Options{Subscription: *sub, ApplyPrincipal: principal, ApplyClientID: *clientID, AllowPrivileged: *allowPrivileged}
+	chk, problems, err := azsens.Vet(ctx, granter, res, opts)
+	if err != nil {
+		return err
+	}
+	if len(problems) > 0 {
+		return errors.New("can't apply this plan:\n  - " + strings.Join(problems, "\n  - "))
+	}
+	waitFor := map[string][]string{}
+	for k, v := range scopes {
+		waitFor[k] = v
+	}
+	for _, c := range chk.Conditionals {
+		fmt.Fprintf(os.Stderr, "  %s\n      %s\n      only if: %s\n", c.Scope, strings.Join(c.Actions, "\n      "), c.Condition)
+		waitFor[c.Scope] = append(waitFor[c.Scope], c.Actions...)
+	}
+
+	runID := newRunID(fmt.Sprint(scopes, chk.Conditionals))
+	fmt.Fprintf(os.Stderr, "asplanned: granting %d scopes to the apply identity\n", len(waitFor))
+	grants, err := granter.Grant(ctx, runID, principal, scopes, chk.Conditionals, time.Now().Add(*wait+12*time.Hour))
 	defer func() {
 		// Fresh context: clean up even after Ctrl-C.
 		if rerr := granter.Revoke(context.Background(), grants); rerr != nil {
@@ -156,8 +176,15 @@ func cmdExecAzure(args []string) error {
 	}
 	fmt.Fprintln(os.Stderr, "asplanned: waiting for the role assignments to take effect")
 	start := time.Now()
-	if err := azrun.WaitEffective(ctx, azrun.New(applyCred), scopes, *wait); err != nil {
+	if err := azrun.WaitEffective(ctx, azrun.New(applyCred), waitFor, *wait); err != nil {
 		return err
+	}
+	sensitive := len(chk.RoleAssignments) > 0 || len(chk.Vaults) > 0
+	var before *azsens.Snapshot
+	if sensitive {
+		if before, err = azsens.Take(ctx, granter, chk); err != nil {
+			return fmt.Errorf("reading access before the apply: %w", err)
+		}
 	}
 	fmt.Fprintf(os.Stderr, "asplanned: in effect after %s; running %q as the apply identity\n", time.Since(start).Round(time.Second), strings.Join(cmdArgs, " "))
 	childEnv = append(childEnv,
@@ -166,7 +193,54 @@ func cmdExecAzure(args []string) error {
 		"ARM_SUBSCRIPTION_ID="+*sub,
 		"ARM_RESOURCE_PROVIDER_REGISTRATIONS=none",
 	)
-	return runner.Run(cmdArgs, "", nil, childEnv...)
+	runErr := runner.Run(cmdArgs, "", nil, childEnv...)
+
+	// Check, as the granter, that the run changed no access the plan
+	// didn't contain. Fresh context: check even after Ctrl-C.
+	var findings []string
+	if sensitive {
+		after, err := azsens.Take(context.Background(), granter, chk)
+		if err != nil {
+			findings = append(findings, "couldn't read access after the apply: "+err.Error())
+		} else {
+			findings = azsens.Verify(before, after, chk, grants.Assignments, opts)
+		}
+	}
+	if now, err := granter.Standing(context.Background(), *sub, principal); err != nil {
+		findings = append(findings, "couldn't list the apply identity's role assignments: "+err.Error())
+	} else {
+		ours := map[string]bool{}
+		for _, id := range grants.Assignments {
+			ours[strings.ToLower(id)] = true
+		}
+		for _, id := range now {
+			if !ours[strings.ToLower(id)] {
+				findings = append(findings, "the apply identity has a role assignment asplanned didn't make: "+id)
+			}
+		}
+	}
+	if len(findings) > 0 {
+		msg := "ACCESS CHANGED OUTSIDE THE PLAN; review and undo these now:\n  - " + strings.Join(findings, "\n  - ")
+		fmt.Fprintln(os.Stderr, "asplanned: "+msg)
+		return errors.Join(runErr, errors.New(msg))
+	}
+	return runErr
+}
+
+func printAzureSensitive(res azmap.Result) {
+	for _, ra := range res.RoleAssignments {
+		role := ra.RoleDefinition
+		if role == "" {
+			role = fmt.Sprintf("%q (looked up before the run)", ra.RoleName)
+		}
+		fmt.Fprintf(os.Stderr, "  role assignment %s: %s role %s for principal %s at %s\n", ra.Address, ra.Op, role, ra.Principal, ra.Scope)
+	}
+	for _, v := range res.Vaults {
+		fmt.Fprintf(os.Stderr, "  key vault %s: %d access policies set, %d removed by the plan; checked after the apply\n", v.ID, len(v.Allowed), len(v.Removable))
+	}
+	for _, ex := range res.Exclusive {
+		fmt.Fprintf(os.Stderr, "  %s: %s must have no other %s (checked before the run)\n", ex.Address, ex.Group, ex.Type)
+	}
 }
 
 func printAzureTiers(res azmap.Result) {
