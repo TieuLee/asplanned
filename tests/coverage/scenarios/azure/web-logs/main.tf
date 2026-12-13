@@ -1,3 +1,9 @@
+terraform {
+  required_providers {
+    azurerm = { source = "hashicorp/azurerm", version = "= 4.81.0" }
+  }
+}
+
 # Common free azurerm resources outside networking: a Linux App Service plan
 # on the free F1 tier and a Log Analytics workspace (billed only for data
 # sent to it; this scenario sends none).

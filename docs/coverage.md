@@ -59,12 +59,14 @@ AWS CLI and, for Azure, the Azure CLI. Share one provider cache between runs:
 export TF_PLUGIN_CACHE_DIR=~/.cache/asplanned-coverage-providers
 ```
 
-**AWS.** Create an apply role for the test (any role your credentials can assume, broad enough
-for the scenarios: asplanned does the limiting), then:
+**AWS.** Create a temporary apply role with the same permissions as the CI one, trusted only by
+you, run, and delete it:
 
 ```bash
-AWS_PROFILE=my-sandbox tests/coverage/run.sh --cloud aws \
-  --aws-role arn:aws:iam::111122223333:role/asplanned-coverage-ci-apply
+export AWS_PROFILE=my-sandbox
+role=$(tests/coverage/local-aws-role.sh create)
+tests/coverage/run.sh --cloud aws --aws-role "$role"
+tests/coverage/local-aws-role.sh delete
 ```
 
 Your current credentials plan, launch asplanned (which assumes the role with the session
@@ -101,19 +103,28 @@ identities:
 - Terraform and the providers (the public code under test) run as a separate OS user, `tfrun`,
   through a `tofu` wrapper that `sudo`s with an allowlist of variables. That user can't read
   `/proc/<pid>/environ` of the runner's processes, where `ACTIONS_ID_TOKEN_REQUEST_TOKEN` is, so a
-  provider can't mint its own OIDC token for the apply role or the granter. Instance metadata
+  provider can't mint its own OIDC token for the apply role or the granter. Every process of that
+  user is killed after each stage, so nothing it starts can watch a later stage's credentials.
+  Variables files live in a directory only the runner user writes, and the runner user never
+  runs `az` with a config directory `tfrun` can write (Azure CLI loads extensions from it).
+  Instance metadata
   (Azure IMDS and WireServer, EC2 IMDS) is blocked for `tfrun` with `iptables`. The setup checks
   both before running.
 - Terraform plan gets a read-only identity; only asplanned holds the apply role or the granter.
+- In CI a failed scoped destroy is **not** retried with unscoped credentials
+  (`--no-cleanup-fallback`): a provider could fail the destroy on purpose to get them. The job
+  fails with exit code 4 and the summary lists what was left, for the maintainer to delete.
   The granter's Azure CLI login is in a directory only the runner user can read.
 - Actions are pinned to commit SHAs, the checkout doesn't keep the `GITHUB_TOKEN`, the
-  `scenarios` input is checked against `^[a-z0-9/-]+$` and passed through the environment, not
-  interpolated into the script.
+  `scenarios` input is checked against `^(aws/|azure/)?[a-z0-9][a-z0-9-]*$`, passed through the
+  environment rather than interpolated, and given to `run.sh` after `--`, so it can't add options.
 - Only `report.md` and `report.json` are uploaded, never logs or state.
 
 ### Identities to create (for the maintainer to approve)
 
-Nothing below exists yet. Use a **dedicated sandbox AWS account and Azure subscription** with
+Nothing below exists yet. The identities are named `asplanned-ci-coverage-*`, outside the
+`asplanned-coverage-ci-*` prefix the scenarios may create and change, so the apply role's IAM
+permissions can never reach the identities themselves. Use a **dedicated sandbox AWS account and Azure subscription** with
 nothing else in them: the apply role and the granter are broad by design, because asplanned is
 what is being tested.
 
@@ -123,9 +134,22 @@ the newer subject format with IDs, use the subject CloudTrail or the Entra sign-
 
 #### GitHub
 
+The default subject accepts any job in the `coverage` environment, so any workflow file on `main`
+that names it qualifies. To pin it to this workflow as well, customize the subject (this changes
+it for every workflow in the repository) and use the longer subject below in place of
+`repo:geek0ps/asplanned:environment:coverage`:
+
+```bash
+gh api -X PUT repos/geek0ps/asplanned/actions/oidc/customization/sub --input - <<'JSON'
+{"use_default": false, "include_claim_keys": ["repo", "context", "job_workflow_ref"]}
+JSON
+# subject: repo:geek0ps/asplanned:environment:coverage:job_workflow_ref:geek0ps/asplanned/.github/workflows/coverage.yml@refs/heads/main
+```
+
+
 1. **Settings → Environments → New environment `coverage`.**
    - Deployment branches and tags: **Selected branches**, add `main` only.
-   - Required reviewers: the maintainer (recommended; scheduled runs then wait for approval).
+   - Required reviewers: the maintainer. Scheduled runs then wait for approval; that is the point.
    - Environment variables: `COVERAGE_AWS_READER_ROLE`, `COVERAGE_AWS_APPLY_ROLE`,
      `COVERAGE_AZURE_TENANT_ID`, `COVERAGE_AZURE_SUBSCRIPTION_ID`,
      `COVERAGE_AZURE_READER_CLIENT_ID`, `COVERAGE_AZURE_GRANTER_CLIENT_ID`,
@@ -163,7 +187,7 @@ Both roles trust only the `coverage` environment of this repository:
 }
 ```
 
-**`asplanned-coverage-ci-reader`** (maximum session 3 hours; plan, leftover check, decoding):
+**`asplanned-ci-coverage-reader`** (maximum session 3 hours; plan, leftover check, decoding):
 the AWS managed `ReadOnlyAccess` policy plus
 
 ```json
@@ -176,7 +200,7 @@ the AWS managed `ReadOnlyAccess` policy plus
 `ReadOnlyAccess` can read data in the account (S3 objects, parameters); that is why the account
 must hold nothing else. The providers under test see these credentials during `plan`.
 
-**`asplanned-coverage-ci-apply`** (maximum session 1 hour; assumed only by asplanned, with the
+**`asplanned-ci-coverage-apply`** (maximum session 1 hour; assumed only by asplanned, with the
 plan's session policy, and by the cleanup after a failed scoped destroy): the AWS managed
 `PowerUserAccess` policy (everything except IAM, Organizations and account management) plus this
 inline policy, which allows IAM only for the scenarios' names and asplanned's temporary policies,
@@ -217,6 +241,12 @@ and keeps everything in eu-west-1 (also in
       "Resource": "arn:aws:iam::ACCOUNT:role/asplanned-coverage-ci-*",
       "Condition": { "StringEquals": { "iam:PassedToService": ["lambda.amazonaws.com", "states.amazonaws.com", "events.amazonaws.com"] } }
     },
+    {
+      "Sid": "NeverTheCoverageIdentities",
+      "Effect": "Deny",
+      "Action": "iam:*",
+      "Resource": ["arn:aws:iam::ACCOUNT:role/asplanned-ci-coverage-*", "arn:aws:iam::ACCOUNT:oidc-provider/*"]
+    },
     { "Sid": "ReadIAM", "Effect": "Allow", "Action": ["iam:Get*", "iam:List*"], "Resource": "*" },
     {
       "Sid": "OnlyEuWest1",
@@ -229,6 +259,13 @@ and keeps everything in eu-west-1 (also in
 }
 ```
 
+Scenario roles can still be given any policy by the apply role, so a scoped apply that went
+wrong could leave a privileged role that trusts something it shouldn't. asplanned's post-apply
+IAM check is what catches that, and is part of what these tests exercise. A stronger setup adds
+a permissions boundary: require `iam:PermissionsBoundary` on `CreateRole`, `PutRolePolicy`,
+`AttachRolePolicy` and `UpdateAssumeRolePolicy`, deny `DeleteRolePermissionsBoundary`, set the
+boundary in the scenarios and pass `--boundary` to asplanned. That isn't done yet.
+
 #### Azure (sandbox subscription)
 
 Three app registrations, each with a service principal and one federated credential (issuer
@@ -237,9 +274,9 @@ Three app registrations, each with a service principal and one federated credent
 
 | App | Audience | Role assignments |
 |---|---|---|
-| `asplanned-coverage-ci-reader` | `api://AzureADTokenExchange` | `Reader` on the subscription |
-| `asplanned-coverage-ci-apply` | `api://AzureADTokenExchange` | **none** (asplanned refuses to run if it has any) |
-| `asplanned-coverage-ci-granter` | `api://asplanned-coverage-granter` | the two custom roles below, on the subscription |
+| `asplanned-ci-coverage-reader` | `api://AzureADTokenExchange` | `Reader` on the subscription |
+| `asplanned-ci-coverage-apply` | `api://AzureADTokenExchange` | **none** (asplanned refuses to run if it has any) |
+| `asplanned-ci-coverage-granter` | `api://asplanned-coverage-granter` | the two custom roles below, on the subscription |
 
 The granter's different audience means the apply identity's token can't be exchanged for the
 granter's. Its login is used only by asplanned and by `run.sh` (cleanup), never by Terraform.
@@ -250,11 +287,11 @@ az ad app federated-credential create --id APP_ID --parameters '{
   "subject": "repo:geek0ps/asplanned:environment:coverage", "audiences": ["AUDIENCE"] }'
 ```
 
-Custom role `asplanned-coverage-ci-granter` (create and remove asplanned's temporary roles):
+Custom role `asplanned-ci-coverage-granter` (create and remove asplanned's temporary roles):
 
 ```json
 {
-  "Name": "asplanned-coverage-ci-granter",
+  "Name": "asplanned-ci-coverage-granter",
   "Description": "Creates and deletes asplanned's temporary roles for the coverage apply identity.",
   "Actions": [
     "Microsoft.Authorization/roleDefinitions/read",
@@ -274,20 +311,24 @@ the apply identity (constrained delegation):
 
 ```bash
 az role assignment create --assignee-object-id GRANTER_SP_OBJECT_ID --assignee-principal-type ServicePrincipal \
-  --role asplanned-coverage-ci-granter --scope /subscriptions/SUBSCRIPTION --condition-version 2.0 --condition "
+  --role asplanned-ci-coverage-granter --scope /subscriptions/SUBSCRIPTION --condition-version 2.0 --condition "
 ((!(ActionMatches{'Microsoft.Authorization/roleAssignments/write'}))
  OR (@Request[Microsoft.Authorization/roleAssignments:PrincipalId] ForAnyOfAnyValues:GuidEquals {APPLY_SP_OBJECT_ID}))
+AND
+((!(ActionMatches{'Microsoft.Authorization/roleAssignments/write'}))
+ OR (@Request[Microsoft.Authorization/roleAssignments:RoleDefinitionId] ForAnyOfAllValues:GuidNotEquals
+     {8e3af657-a8ff-443c-a75c-2fe8c4bcb635, 18d7d88d-d35e-4fb5-a5c3-7773c20a72d9, f58310d9-a9f6-439a-9e8d-f62e7b41a168}))
 AND
 ((!(ActionMatches{'Microsoft.Authorization/roleAssignments/delete'}))
  OR (@Resource[Microsoft.Authorization/roleAssignments:PrincipalId] ForAnyOfAnyValues:GuidEquals {APPLY_SP_OBJECT_ID}))"
 ```
 
-Custom role `asplanned-coverage-ci-cleanup` (delete the run's resource group when a scoped
+Custom role `asplanned-ci-coverage-cleanup` (delete the run's resource group when a scoped
 destroy fails), also assigned to the granter on the subscription:
 
 ```json
 {
-  "Name": "asplanned-coverage-ci-cleanup",
+  "Name": "asplanned-ci-coverage-cleanup",
   "Description": "Deletes coverage resource groups left by a failed scoped destroy.",
   "Actions": ["*/read", "*/delete"],
   "NotActions": ["Microsoft.Authorization/*"],
@@ -295,9 +336,13 @@ destroy fails), also assigned to the granter on the subscription:
 }
 ```
 
-The granter can still give the apply identity any permissions it likes (Azure can't limit what a
-custom role contains), but only asplanned holds the granter's login, and the apply identity's
-token reaches Terraform only while asplanned's roles for the plan exist.
+The second clause keeps the granter from assigning Owner, User Access Administrator or Role Based
+Access Control Administrator. It can still put any actions in a custom role it creates (Azure
+can't limit what a custom role contains), and the cleanup role's `*/delete` makes it close to
+Owner for deletes. What keeps that safe is that only asplanned and `run.sh` hold the granter's
+login, in a directory `tfrun` can't read; the apply identity's token reaches Terraform only while
+asplanned's roles for the plan exist. In CI the cleanup role is only needed if you delete
+leftovers from the workflow; you can leave it out and delete them by hand.
 
 ### Limits
 

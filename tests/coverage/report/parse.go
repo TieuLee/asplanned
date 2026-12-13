@@ -237,6 +237,11 @@ var (
 	rePrincipl = regexp.MustCompile(`User: arn:[^ ]+ is not`)
 	reAKID     = regexp.MustCompile(`\b(AKIA|ASIA)[A-Z0-9]{16}\b`)
 	reEncoded  = regexp.MustCompile(`([Ee]ncoded authorization failure message:\s*)[A-Za-z0-9_\-+/=]{20,}`)
+	reJWT      = regexp.MustCompile(`eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*`)
+	reBearer   = regexp.MustCompile(`(?i)bearer\s+\S+`)
+	reKV       = regexp.MustCompile(`(?i)\b(sig|secret|client_secret|password|token|key|sas)=[^&\s"']+`)
+	reLong     = regexp.MustCompile(`[A-Za-z0-9/+=_-]{40,}`)
+	reEmail    = regexp.MustCompile(`[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}`)
 	reRequest  = regexp.MustCompile(`(?i)(RequestID|request id|x-ms-request-id|correlation id|tracking id)[:=]?\s*"?[A-Za-z0-9-]+"?`)
 )
 
@@ -245,11 +250,23 @@ var (
 // shared and committed.
 func Redact(s string) string {
 	s = reEncoded.ReplaceAllString(s, "${1}{encoded}")
+	s = reJWT.ReplaceAllString(s, "{jwt}")
+	s = reBearer.ReplaceAllString(s, "Bearer {redacted}")
+	s = reKV.ReplaceAllString(s, "$1={redacted}")
+	s = reEmail.ReplaceAllString(s, "{email}")
 	s = rePrincipl.ReplaceAllString(s, "User: {principal} is not")
 	s = reSub.ReplaceAllString(s, "/subscriptions/{subscription}")
 	s = reGUID.ReplaceAllString(s, "{guid}")
 	s = reAccount.ReplaceAllString(s, "{account}")
 	s = reAKID.ReplaceAllString(s, "{access-key}")
 	s = reRequest.ReplaceAllString(s, "$1 {id}")
+	// Long opaque strings (secret keys, session tokens), but not ARNs, IDs
+	// or paths, which have separators every few characters.
+	s = reLong.ReplaceAllStringFunc(s, func(m string) string {
+		if strings.Count(m, "/") > 2 || strings.Count(m, "-") > 3 {
+			return m
+		}
+		return "{redacted}"
+	})
 	return s
 }

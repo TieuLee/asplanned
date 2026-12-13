@@ -258,7 +258,7 @@ func Markdown(r *Report) string {
 			if act == "" {
 				act = "(not in the message)"
 			}
-			fmt.Fprintf(&b, "| %s | %s | %s | %s | `%s` | `%s` | %s |\n", k.cloud, k.rtype, k.op, k.kind, act, k.scope, strings.Join(groups[k], ", "))
+			fmt.Fprintf(&b, "| %s | %s | %s | %s | `%s` | `%s` | %s |\n", cell(k.cloud), cell(k.rtype), cell(k.op), k.kind, cell(act), cell(k.scope), cell(strings.Join(groups[k], ", ")))
 		}
 	}
 	b.WriteString("\n## Refused by asplanned (not supported yet)\n\n")
@@ -273,7 +273,7 @@ func Markdown(r *Report) string {
 				continue
 			}
 			seen[k] = true
-			fmt.Fprintf(&b, "| %s | %s | %s | %s/%s |\n", f.Cloud, f.ResourceType, f.Message, f.Scenario, f.Stage)
+			fmt.Fprintf(&b, "| %s | %s | %s | %s/%s |\n", cell(f.Cloud), cell(f.ResourceType), cell(f.Message), cell(f.Scenario), f.Stage)
 		}
 	}
 	b.WriteString("\n## Other errors\n\n")
@@ -281,9 +281,15 @@ func Markdown(r *Report) string {
 		b.WriteString("None.\n")
 	}
 	for _, f := range other {
-		fmt.Fprintf(&b, "- %s/%s/%s %s: %s\n", f.Cloud, f.Scenario, f.Stage, f.Address, f.Message)
+		fmt.Fprintf(&b, "- %s/%s/%s %s: %s\n", cell(f.Cloud), cell(f.Scenario), f.Stage, cell(f.Address), cell(f.Message))
 	}
 	return b.String()
+}
+
+// cell makes provider-controlled text safe in a Markdown table or list:
+// no pipes, HTML, backticks or line breaks.
+func cell(s string) string {
+	return strings.NewReplacer("|", "\\|", "<", "&lt;", ">", "&gt;", "`", "'", "\n", " ", "\r", " ").Replace(s)
 }
 
 func appendUnique(s []string, v string) []string {

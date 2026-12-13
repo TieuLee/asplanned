@@ -176,3 +176,17 @@ func TestBuildAndMarkdown(t *testing.T) {
 		t.Fatalf("markdown:\n%s", md)
 	}
 }
+
+func TestRedactSecrets(t *testing.T) {
+	in := `token eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJ4In0.c2lnbmF0dXJl Authorization: Bearer abc.def sig=AbC%2Bdef user me@example.com key wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEYzz`
+	out := Redact(in)
+	for _, leak := range []string{"eyJhbGci", "abc.def", "AbC%2B", "me@example.com", "wJalrXUtnFEMI"} {
+		if strings.Contains(out, leak) {
+			t.Errorf("leaks %q: %s", leak, out)
+		}
+	}
+	keep := "/subscriptions/{subscription}/resourceGroups/asplanned-coverage-ci-abc-rg/providers/Microsoft.Network/virtualNetworks/asplanned-coverage-ci-abc-network-vnet"
+	if Redact(keep) != keep {
+		t.Errorf("changed a scope: %s", Redact(keep))
+	}
+}

@@ -1,9 +1,8 @@
 # Copied into every Azure scenario by run.sh. Do not add resources here.
+# Each scenario declares its providers (a module may have only one
+# required_providers block), always including azurerm = 4.81.0.
 terraform {
   required_version = ">= 1.6"
-  required_providers {
-    azurerm = { source = "hashicorp/azurerm", version = "= 4.81.0" }
-  }
 }
 
 variable "prefix" {

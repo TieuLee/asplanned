@@ -1,3 +1,9 @@
+terraform {
+  required_providers {
+    azurerm = { source = "hashicorp/azurerm", version = "= 4.81.0" }
+  }
+}
+
 # Plain azurerm networking, the types asplanned supports today: a virtual
 # network, subnets, a network security group with rules, a route table with
 # a route, their subnet associations and an application security group.

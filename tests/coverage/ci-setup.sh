@@ -7,7 +7,7 @@ case "${1:-}" in
   validate)
     # Scenario names come from a workflow_dispatch input: allow only names.
     for s in ${2:-}; do
-      [[ "$s" =~ ^(aws/|azure/)?[a-z0-9-]+$ ]] || { echo "invalid scenario name: $s" >&2; exit 1; }
+      [[ "$s" =~ ^(aws/|azure/)?[a-z0-9][a-z0-9-]*$ ]] || { echo "invalid scenario name: $s" >&2; exit 1; }
     done
     ;;
   user)
@@ -38,13 +38,16 @@ case "${1:-}" in
   azdirs)
     # Two Azure CLI config directories, so each login is used only where
     # it's meant to be.
-    install -d -m 700 "$2" "$3"   # the reader's under /srv/coverage, the granter's in RUNNER_TEMP
+    install -d -m 700 "$2" "$3"   # both in RUNNER_TEMP, which tfrun can't enter
     { echo "READER_DIR=$2"; echo "GRANTER_DIR=$3"; } >> "$GITHUB_ENV"
     ;;
   share)
-    # The reader login (Reader role only) is used by tfrun for terraform plan.
-    sudo setfacl -R -m u:tfrun:rwX,d:u:tfrun:rwX "$2"
-    sudo setfacl -m u:tfrun:x "$(dirname "$2")"
+    # tfrun gets its own copy of the reader login (Reader role only) for
+    # terraform plan. The runner user never runs az with a directory tfrun
+    # can write: az loads extensions and config from it.
+    sudo cp -a "$2" "$3"
+    sudo chown -R tfrun "$3"
+    sudo chmod 700 "$3"
     ;;
   summary)
     if [ -f "$2/report.md" ]; then cat "$2/report.md" >> "$GITHUB_STEP_SUMMARY"; else echo "No report was written." >> "$GITHUB_STEP_SUMMARY"; fi

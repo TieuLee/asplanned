@@ -38,7 +38,9 @@
 #
 # Exit codes: 0 finished (gaps are in the report), 2 usage, 4 something was left behind.
 set -euo pipefail
-
+# (The body is wrapped in main() and called on the last line, so bash has
+# read the whole file before it starts: editing it during a run is safe.)
+main() {
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/../.." && pwd)
 
@@ -71,17 +73,22 @@ while [ $# -gt 0 ]; do
     --azure-location) az_location=$2; shift ;;
     --plan-azure-config-dir) plan_az_dir=$2; shift ;;
     -h|--help) sed -n '2,/^set -euo/p' "$0" | sed '$d; s/^# \{0,1\}//'; exit 0 ;;
-    --*) die "unknown option $1" ;;
+    --) shift; while [ $# -gt 0 ]; do scenarios+=("$1"); shift; done; break ;;
+    -*) die "unknown option $1" ;;
     *) scenarios+=("$1") ;;
   esac
   shift
 done
 
 case "$cloud" in aws|azure|all) ;; *) die "--cloud is aws, azure or all" ;; esac
+for s in ${scenarios[@]+"${scenarios[@]}"}; do
+  [[ "$s" =~ ^((aws|azure)/)?[a-z0-9][a-z0-9-]*$ ]] || die "invalid scenario name $s"
+done
 case "$tf" in tofu|terraform) ;; *) die "--tf is tofu or terraform" ;; esac
 [[ -z "$run_id" ]] && run_id=$(od -An -N3 -tx1 /dev/urandom | tr -d ' \n')
 [[ "$run_id" =~ ^[a-z0-9]{1,8}$ ]] || die "--run-id must be 1-8 lowercase letters or digits"
 [[ -z "$run_as" || "$run_as" =~ ^[a-z_][a-z0-9_-]*$ ]] || die "--run-as must be a user name"
+[[ -n "$run_as" && $update_locks = 1 ]] && die "--update-locks reads files the other user wrote; don't use it with --run-as"
 prefix="asplanned-coverage-ci-$run_id"
 tf_path=$(command -v "$tf") || die "$tf not found"
 command -v jq >/dev/null || die "jq not found"
@@ -91,6 +98,9 @@ out=$(cd "$out" && pwd)
 # Logs and binaries are for this user only. With --run-as the other user
 # needs to reach work/ and the provider cache, nothing else.
 chmod 700 "$out/bin" "$out/results"
+# Variables files: written by this user only, readable by the other.
+vars="$out/vars"
+mkdir -p "$vars" && chmod 755 "$vars"
 if [ -n "$run_as" ]; then chmod 711 "$out"; else chmod 700 "$out"; fi
 
 # Which scenarios to run.
@@ -200,9 +210,14 @@ with_env() {
 unscoped_aws() {
   local token j
   if [ $aws_oidc = 1 ]; then
-    token=$(curl -fsS -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=sts.amazonaws.com" | jq -r .value)
+    # The request token and the JWT go through stdin and a private file,
+    # never on a command line (other users can read /proc/PID/cmdline).
+    token=$(mktemp "$out/bin/jwt.XXXXXX")
+    printf 'header = "Authorization: Bearer %s"\nurl = "%s&audience=sts.amazonaws.com"\n' \
+      "$ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL" | curl -fsS --config - | jq -r .value > "$token"
     j=$(aws sts assume-role-with-web-identity --role-arn "$aws_role" --role-session-name "asplanned-coverage-cleanup" \
-      --web-identity-token "$token" --duration-seconds 3600 --region "$aws_region" --output json)
+      --web-identity-token "file://$token" --duration-seconds 3600 --region "$aws_region" --output json) || { rm -f "$token"; return 1; }
+    rm -f "$token"
   else
     j=$(aws sts assume-role --role-arn "$aws_role" --role-session-name "asplanned-coverage-cleanup" --region "$aws_region" --output json)
   fi
@@ -217,6 +232,12 @@ stage() {
   local dir=$1 res=$2 name=$3; shift 3
   local rc=0
   (cd "$dir" && "$@") > "$res/$name.jsonl" 2> "$res/$name.log" || rc=$?
+  if [ -n "$run_as" ]; then
+    # Nothing the code under test started may outlive its stage: a leftover
+    # process could read the next stage's credentials.
+    sudo -n pkill -KILL -u "$run_as" 2>/dev/null || true
+    if pgrep -u "$run_as" >/dev/null 2>&1; then echo "processes of $run_as survived; stopping" >&2; exit 5; fi
+  fi
   echo "$rc" > "$res/$name.exit"
   if [ $rc = 0 ]; then log "  $name: ok"; else log "  $name: FAILED (exit $rc)"; fi
   return $rc
@@ -226,7 +247,7 @@ tfplan() { # tfplan DIR RES NAME CLOUD [extra plan args]
   local dir=$1 res=$2 name=$3 c=$4; shift 4
   local envs=()
   if [ "$c" = aws ]; then envs=(${plan_aws[@]+"${plan_aws[@]}"}); else envs=(${plan_az[@]+"${plan_az[@]}"}); fi
-  stage "$dir" "$res" "$name" with_env ${envs[@]+"${envs[@]}"} -- "$wrapper" plan -json -input=false -lock=false -var-file=coverage.tfvars.json "$@"
+  stage "$dir" "$res" "$name" with_env ${envs[@]+"${envs[@]}"} -- "$wrapper" plan -json -input=false -lock=false -var-file="$vars/$c/$(basename "$dir").tfvars.json" "$@"
 }
 
 exec_aws() { # exec_aws DIR RES NAME PLANFILE
@@ -247,30 +268,37 @@ exec_azure() { # exec_azure DIR RES NAME PLANFILE
 prepare() {
   local c=$1 name=$2 wname=$3
   local src="$here/scenarios/$c/$name" dir="$out/work/$c/$wname" res="$out/results/$c/$wname"
-  mkdir -p "$res" "$dir"
+  local vf="$vars/$c/$wname.tfvars.json"
+  mkdir -p "$res" "$dir" "$vars/$c"
   cp "$src"/*.tf "$here/scenarios/$c/_common/common.tf" "$dir/"
   [ -f "$src/.terraform.lock.hcl" ] && cp "$src/.terraform.lock.hcl" "$dir/"
   if [ "$c" = aws ]; then
     jq -n --arg p "$prefix-$name" --arg r "$aws_region" --arg t "$run_id" \
-      '{prefix: $p, region: $r, tag_value: $t}' > "$dir/coverage.tfvars.json"
+      '{prefix: $p, region: $r, tag_value: $t}' > "$vf"
   else
     jq -n --arg p "$prefix-$name" --arg s "$az_sub" --arg g "$prefix-rg" --arg l "$az_location" \
-      '{prefix: $p, subscription_id: $s, resource_group_name: $g, location: $l}' > "$dir/coverage.tfvars.json"
+      '{prefix: $p, subscription_id: $s, resource_group_name: $g, location: $l}' > "$vf"
   fi
   [ -n "$run_as" ] && sudo -n chown -R "$run_as" "$dir"
   local lockmode=()
   [ -f "$src/.terraform.lock.hcl" ] && [ $update_locks = 0 ] && [ "$tf" = tofu ] && lockmode=(-lockfile=readonly)
-  stage "$dir" "$res" init with_env -- "$wrapper" init -input=false -no-color ${lockmode[@]+"${lockmode[@]}"} || return 1
+  # Provider downloads fail now and then; try once more.
+  stage "$dir" "$res" init with_env -- "$wrapper" init -input=false -no-color ${lockmode[@]+"${lockmode[@]}"} ||
+    stage "$dir" "$res" init with_env -- "$wrapper" init -input=false -no-color ${lockmode[@]+"${lockmode[@]}"} || return 1
   if [ $update_locks = 1 ] && [ "$tf" = tofu ]; then
     cp "$dir/.terraform.lock.hcl" "$src/.terraform.lock.hcl"
   fi
 }
 
 # set_stage DIR VALUE: the apply or update variant of the scenario.
-set_stage() {
-  local f="$1/coverage.tfvars.json" tmp
-  tmp=$(jq --arg s "$2" '. + {stage: $s}' "$f")
-  if [ -n "$run_as" ]; then printf '%s\n' "$tmp" | sudo -n -u "$run_as" tee "$f" >/dev/null; else printf '%s\n' "$tmp" > "$f"; fi
+set_stage() { # set_stage CLOUD WORKNAME apply|update
+  local f="$vars/$1/$2.tfvars.json" tmp
+  tmp=$(jq --arg s "$3" '. + {stage: $s}' "$f") && printf '%s\n' "$tmp" > "$f"
+}
+
+# rmwork PATH...: remove files in the work directory, as the user that owns them.
+rmwork() {
+  if [ -n "$run_as" ]; then sudo -n rm -rf "$@" || true; else rm -rf "$@" || true; fi
 }
 
 left=0  # set when a cleanup fails
@@ -280,14 +308,14 @@ lifecycle() {
   local c=$1 name=$2 wname=$3 run=exec_$1
   local dir="$out/work/$c/$wname" res="$out/results/$c/$wname"
   log "$c/$wname"
-  if ! prepare "$c" "$name" "$wname"; then rm -rf "$dir/.terraform"; return; fi
+  if ! prepare "$c" "$name" "$wname"; then rmwork "$dir/.terraform"; return; fi
   local applied=0
   if tfplan "$dir" "$res" plan-apply "$c" -out=apply.tfplan; then
     $run "$dir" "$res" apply apply.tfplan && applied=1
     if [ $applied = 1 ] && [[ "$name" != _rg ]]; then
-      set_stage "$dir" update
+      set_stage "$c" "$wname" update || true
       tfplan "$dir" "$res" plan-update "$c" -out=update.tfplan && $run "$dir" "$res" update update.tfplan || true
-      set_stage "$dir" apply
+      set_stage "$c" "$wname" apply || true
     fi
   fi
   # Destroy whatever exists, even after a failed apply.
@@ -310,8 +338,7 @@ lifecycle() {
     fi
   fi
   # Keep logs and state; drop providers and modules to save space.
-  if [ -n "$run_as" ]; then sudo -n rm -rf "$dir/.terraform"; else rm -rf "$dir/.terraform"; fi
-  rm -f "$dir"/*.tfplan 2>/dev/null || sudo -n rm -f "$dir"/*.tfplan 2>/dev/null || true
+  rmwork "$dir/.terraform" "$dir/apply.tfplan" "$dir/update.tfplan" "$dir/destroy.tfplan"
 }
 
 cleanup() { # cleanup CLOUD DIR RES NAME
@@ -361,7 +388,7 @@ for s in "${selected[@]}"; do
     fi
   fi
   [ "$c" = azure ] && [ $azure_rg = 2 ] && continue
-  lifecycle "$c" "$name" "$name"
+  lifecycle "$c" "$name" "$name" || { left=1; log "$c/$name stopped early; check what it left"; }
 done
 
 if [ $azure_rg -ge 1 ]; then
@@ -376,7 +403,7 @@ if [ $azure_rg -ge 1 ]; then
   else
     left=1
   fi
-  if [ -n "$run_as" ]; then sudo -n rm -rf "$d/.terraform"; else rm -rf "$d/.terraform"; fi
+  rmwork "$d/.terraform"
 fi
 
 # --- Leftovers ------------------------------------------------------------
@@ -389,7 +416,7 @@ if [ $want_aws = 1 ]; then
   with_env ${plan_aws[@]+"${plan_aws[@]}"} -- aws iam list-policies --scope Local --query "Policies[?starts_with(PolicyName, '$prefix')].Arn" --output text >> "$out/leftovers.txt" 2>/dev/null || true
 fi
 if [ $want_azure = 1 ]; then
-  with_env ${plan_az[@]+"${plan_az[@]}"} -- az group list --subscription "$az_sub" --query "[?starts_with(name, '$prefix')].name" -o tsv >> "$out/leftovers.txt" 2>/dev/null || echo "couldn't list Azure resource groups" >> "$out/leftovers.txt"
+  az group list --subscription "$az_sub" --query "[?starts_with(name, '$prefix')].name" -o tsv >> "$out/leftovers.txt" 2>/dev/null || echo "couldn't list Azure resource groups" >> "$out/leftovers.txt"
 fi
 sed -i.bak '/^[[:space:]]*$/d; /^None$/d' "$out/leftovers.txt" && rm -f "$out/leftovers.txt.bak"
 # The tagging API can list deleted resources for a while; say so rather than fail.
@@ -403,3 +430,5 @@ fi
 with_env ${plan_aws[@]+"${plan_aws[@]}"} -- "$out/bin/coverage-report" $([ $want_aws = 1 ] && echo -decode-aws) "$out" || true
 log "report: $out/report.md"
 [ $left = 0 ] || exit 4
+}
+main "$@"

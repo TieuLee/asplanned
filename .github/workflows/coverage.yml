@@ -81,7 +81,7 @@ jobs:
           # shellcheck disable=SC2086 # SCENARIOS was validated above
           tests/coverage/run.sh --cloud aws --run-as tfrun --tf tofu \
             --out /srv/coverage/out --aws-role "$APPLY_ROLE" --aws-oidc --aws-region eu-west-1 \
-            $SCENARIOS
+            --no-cleanup-fallback -- $SCENARIOS
       - name: Summary
         if: always()
         run: tests/coverage/ci-setup.sh summary /srv/coverage/out
@@ -125,9 +125,9 @@ jobs:
         run: tests/coverage/ci-setup.sh user
       - name: Separate Azure CLI logins
         # Sets READER_DIR and GRANTER_DIR for the later steps.
-        run: tests/coverage/ci-setup.sh azdirs /srv/coverage/az-reader "$RUNNER_TEMP/az-granter"
-      # Reader: Reader on the coverage subscription, for terraform plan and
-      # the leftover check. Its login is shared with tfrun.
+        run: tests/coverage/ci-setup.sh azdirs "$RUNNER_TEMP/az-reader" "$RUNNER_TEMP/az-granter"
+      # Reader: Reader on the coverage subscription, for terraform plan. tfrun
+      # gets a copy of its login.
       - uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
         env:
           AZURE_CONFIG_DIR: ${{ env.READER_DIR }}
@@ -147,7 +147,7 @@ jobs:
           subscription-id: ${{ vars.COVERAGE_AZURE_SUBSCRIPTION_ID }}
           audience: api://asplanned-coverage-granter
       - name: Share the reader login with tfrun
-        run: tests/coverage/ci-setup.sh share "$READER_DIR"
+        run: tests/coverage/ci-setup.sh share "$READER_DIR" /srv/coverage/az-reader
       - name: Run Azure scenarios
         env:
           AZURE_CONFIG_DIR: ${{ env.GRANTER_DIR }}
@@ -159,8 +159,8 @@ jobs:
           tests/coverage/run.sh --cloud azure --run-as tfrun --tf tofu \
             --out /srv/coverage/out --azure-oidc \
             --azure-client-id "$APPLY_CLIENT_ID" --azure-tenant-id "$TENANT_ID" --azure-subscription "$SUBSCRIPTION_ID" \
-            --plan-azure-config-dir "$READER_DIR" \
-            $SCENARIOS
+            --plan-azure-config-dir /srv/coverage/az-reader --no-cleanup-fallback \
+            -- $SCENARIOS
       - name: Summary
         if: always()
         run: tests/coverage/ci-setup.sh summary /srv/coverage/out
@@ -169,7 +169,7 @@ jobs:
         run: |
           AZURE_CONFIG_DIR="$GRANTER_DIR" az logout || true
           AZURE_CONFIG_DIR="$READER_DIR" az logout || true
-          sudo rm -rf "$GRANTER_DIR" "$READER_DIR"
+          sudo rm -rf "$GRANTER_DIR" "$READER_DIR" /srv/coverage/az-reader
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
