@@ -21,10 +21,8 @@ import (
 var kmsReads = []string{"kms:DescribeKey", "kms:GetKeyPolicy", "kms:GetKeyRotationStatus", "kms:ListResourceTags", "kms:ListAliases"}
 
 func init() {
-	// KMS writes are never allowed on any key: other KMS types (key policies,
-	// grants, replica and external keys) fail closed until mapped exactly,
-	// and other resources' KMS actions are left out.
-	guardedServices["kms"] = "aws_kms_"
+	// KMS is in guardedServices: KMS writes are never allowed on any key.
+	// Other KMS types fail closed until mapped exactly.
 
 	registerType("aws_kms_key", mapper{
 		delete: []string{"kms:ScheduleKeyDeletion"},

@@ -94,9 +94,11 @@ func cmdPolicy(args []string) error {
 	partition := fs.String("partition", "aws", "AWS partition")
 	boundary := fs.String("boundary", "", "permissions boundary policy ARN that every role the plan touches must have")
 	tagFlag := fs.String("tag", "", "KEY=VALUE tag that resources without exact ARNs must carry; their writes are limited to resources with it")
+	auditOff := fs.String("allow-audit-off", "", "comma-separated resource addresses allowed to stop or delete audit logging (CloudTrail, GuardDuty, Config)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	allowAuditOff(*auditOff)
 	if fs.NArg() != 1 {
 		return errors.New("policy needs one plan JSON file (or -)")
 	}
@@ -120,12 +122,16 @@ func cmdPolicy(args []string) error {
 	if err != nil {
 		return err
 	}
-	doc, _, err := build(p, awsmap.Target{Partition: *partition, Region: *region, Account: *account, Boundary: *boundary, Tag: tag})
+	target := awsmap.Target{Partition: *partition, Region: *region, Account: *account, Boundary: *boundary, Tag: tag}
+	doc, _, err := build(p, target)
 	if err != nil {
 		return err
 	}
 	b, _ := json.Marshal(doc)
 	fmt.Println(string(b))
+	if !awsmap.ExpectSensitive(p, target).Empty() {
+		fmt.Fprintln(os.Stderr, "asplanned: warning: this plan has IAM users or groups, OIDC providers, KMS keys or audit logging. IAM can't limit everything these writes contain (policy documents, group members, audit settings), so this policy relies on the check `asplanned exec` runs after the apply. Using it without that check is not safe.")
+	}
 	if len(b) > policy.MaxInlineChars {
 		parts, err := policy.Split(doc)
 		if err != nil {
@@ -150,9 +156,14 @@ func cmdExec(args []string) error {
 	tokenFile := fs.String("web-identity-token-file", "", "assume --role directly with the OIDC token in this file, instead of current AWS credentials")
 	githubOIDC := fs.Bool("github-oidc", false, "assume --role directly with a GitHub Actions OIDC token (needs permissions: id-token: write)")
 	duration := fs.Duration("duration", time.Hour, "how long the scoped credentials last (15m to the role's maximum; 1h at most when assuming from another role)")
+	auditOff := fs.String("allow-audit-off", "", "comma-separated resource addresses allowed to stop or delete audit logging (CloudTrail, GuardDuty, Config)")
+	fs.BoolVar(&allowUnchecked, "allow-unchecked", false, "after the apply, only warn about IAM documents and audit settings that weren't known at plan time, instead of failing")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	allowAuditOff(*auditOff)
+	durationSet := false
+	fs.Visit(func(f *flag.Flag) { durationSet = durationSet || f.Name == "duration" })
 	cmdArgs := fs.Args()
 	if *duration < 15*time.Minute || *duration > 12*time.Hour {
 		return errors.New("--duration must be between 15m and 12h")
@@ -184,9 +195,15 @@ func cmdExec(args []string) error {
 	if err != nil {
 		return err
 	}
-	doc, res, err := build(p, awsmap.Target{Partition: partition, Region: *region, Account: account, Boundary: *boundary, Tag: tag})
+	target := awsmap.Target{Partition: partition, Region: *region, Account: account, Boundary: *boundary, Tag: tag}
+	doc, res, err := build(p, target)
 	if err != nil {
 		return err
+	}
+	if !durationSet && !awsmap.ExpectSensitive(p, target).Empty() {
+		// Less time for anything done with the credentials and undone
+		// before the post-apply check.
+		*duration = 15 * time.Minute
 	}
 	b, _ := json.Marshal(doc)
 	if *dryRun {
@@ -246,11 +263,12 @@ func cmdExec(args []string) error {
 	signal.Notify(sig, os.Interrupt)
 	defer signal.Stop(sig)
 	fmt.Fprintf(os.Stderr, "asplanned: running %q with credentials limited to the plan\n", strings.Join(cmdArgs, " "))
-	runErr := runner.Run(cmdArgs, *region, creds)
-	if err := checkIAM(ctx, *region, creds, res.IAM); err != nil {
-		return errors.Join(runErr, err)
+	sc, err := startSensitive(ctx, *region, as, p, target)
+	if err != nil {
+		return err
 	}
-	return runErr
+	runErr := runner.Run(cmdArgs, *region, creds)
+	return errors.Join(runErr, checkIAM(ctx, *region, creds, res.IAM), sc.finish(ctx))
 }
 
 // checkIAM compares IAM roles and policies with the plan after the apply.

@@ -71,13 +71,15 @@ For other CI systems, write the token to a file and use `--web-identity-token-fi
 
 Either way, the OIDC token variables (`ACTIONS_ID_TOKEN_REQUEST_*`) and all `AWS_*` variables are removed before Terraform starts, so a provider can't get its own token or broader credentials. For large plans, asplanned uses a short unscoped session of the apply role, inside its own process only, to create and delete the temporary policies.
 
+On Linux, though, a process can read the environment of other processes run by the same user through `/proc/PID/environ`, so with `--github-oidc` a provider could still find the token request variables in asplanned's own process. Run Terraform as a different OS user (for example through a `sudo -u` wrapper), as [.github/workflows/coverage.yml](.github/workflows/coverage.yml) does.
+
 ## How tightly each resource is limited
 
 asplanned works with about 1,560 AWS resource types, in up to three tiers. It tells you which tier each resource in your plan got.
 
-- **Exact (38 types):** writes are limited to the exact ARNs in the plan. These types are mapped by hand: S3 buckets, their settings and objects; SQS; SNS topics and policies; CloudWatch log groups, metric filters and alarms; EventBridge rules and targets; DynamoDB; Lambda functions and permissions; Step Functions state machines; ECS clusters; ECR repositories and policies; SSM parameters; Secrets Manager secrets; and IAM roles, policies, attachments and instance profiles. A resource may only pass the role it names, and an attachment may only attach the policy in the plan. Run `asplanned types` for the list.
+- **Exact (96 types):** writes are limited to the exact ARNs in the plan. These types are mapped by hand: S3 buckets, their settings and objects; SQS and its policies; SNS topics, policies and subscriptions; CloudWatch log groups, streams, filters, alarms and dashboards; EventBridge rules, targets, buses, archives and schedules; DynamoDB; Lambda functions, aliases, URLs, layers and permissions; Step Functions; ECS clusters and services; ECR; SSM parameters; Secrets Manager secrets, versions, policies and rotation; RDS, ElastiCache and Redshift subnet and parameter groups; Route 53 records; IAM roles, users, groups, policies, attachments, OIDC providers and instance profiles; KMS key updates and aliases; and CloudTrail, GuardDuty and Config. A resource may only pass the role it names, and an attachment may only attach the policy in the plan. Run `asplanned types` for the list, and see [docs/aws-exact-types.md](docs/aws-exact-types.md) and [docs/aws-sensitive-types.md](docs/aws-sensitive-types.md) for how each is limited.
 - **By tag (with `--tag KEY=VALUE`):** for every other type, writes are limited to resources in this account and region that carry the tag. See below.
-- **Actions only (without `--tag`, about 1,520 types, including EKS, VPC, EC2, RDS and KMS):** writes are limited to the actions the resource type needs, on any resource of that kind. For example, a plan with an EKS cluster can create EKS clusters, but it can't create IAM users or touch S3. Run `asplanned types --all` for the list.
+- **Actions only (without `--tag`, about 1,520 types, including EKS, VPC, EC2 and RDS):** writes are limited to the actions the resource type needs, on any resource of that kind. For example, a plan with an EKS cluster can create EKS clusters, but it can't create IAM users or touch S3. Run `asplanned types --all` for the list.
 
 ### Limiting by tag
 
@@ -124,6 +126,10 @@ asplanned exec --boundary arn:aws:iam::111122223333:policy/app-boundary \
   -- terraform apply plan.tfplan
 ```
 
+### Users, groups, KMS and audit logging
+
+IAM users and groups, OIDC providers, KMS key updates and aliases, and CloudTrail, GuardDuty and Config are limited exactly and compared after the apply with the plan and with a snapshot taken before it. Users the plan creates must have no credentials. A plan that deletes a trail or turns logging off is refused unless the resource is named in `--allow-audit-off`. When the check finds unplanned changes it can undo, it writes a `restore.sh` for you to review. Creating KMS keys, access keys and login profiles is still refused. Details: [docs/aws-sensitive-types.md](docs/aws-sensitive-types.md).
+
 ### Large plans
 
 An inline session policy is limited to 2,048 characters, which fits about 10 resources. For larger plans, asplanned splits the policy into up to 10 temporary managed policies under the IAM path `/asplanned/`, uses them for the run, and deletes them afterwards. The identity running asplanned needs `iam:CreatePolicy` and `iam:DeletePolicy` on `arn:aws:iam::ACCOUNT:policy/asplanned/*`.
@@ -154,6 +160,10 @@ asplanned exec --azure-client-id APP_ID --azure-tenant-id TENANT --azure-subscri
 ```
 
 The granter needs to create custom roles and role assignments in the subscription. Limit it with Azure's [constrained delegation](https://learn.microsoft.com/azure/role-based-access-control/delegate-role-assignments-overview) so it can only assign roles to the apply identity. In CI with `--github-oidc`, give the granter's federated credential a different audience from the apply identity's (which uses `api://AzureADTokenExchange`), so Terraform can't swap its token for the granter's. See [docs/design-other-clouds.md](docs/design-other-clouds.md) for the reasoning.
+
+## Coverage tests
+
+[tests/coverage](tests/coverage) applies, updates and destroys popular public modules (`terraform-aws-modules` and common `azurerm` resources) through `asplanned exec` and reports any missing actions. See [docs/coverage.md](docs/coverage.md) to run them.
 
 ## The problem
 

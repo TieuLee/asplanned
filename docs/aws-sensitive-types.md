@@ -1,6 +1,6 @@
-# Sensitive AWS types (aws-sensitive)
+# IAM users and groups, OIDC providers, KMS and audit logging
 
-For the README sections "IAM roles and policies", "How tightly each resource is limited" and "Threat model".
+These types can change who has access or whether actions are logged. asplanned used to refuse them; it now limits them exactly and checks them after the apply.
 
 ## New exact types
 
@@ -26,7 +26,7 @@ Updating a key grants only the actions for what the plan changes, on the key's A
 
 Creating a key fails closed. A new key's ID is random. KMS needs `kms:TagResource` and `kms:PutKeyPolicy` on the new key while creating it, and IAM can only tell the new key from existing ones by its tags. An existing key may already have the same tags (from `default_tags`) or be given them during the apply, and then its policy could be replaced. Create keys with a broader role, then manage them with asplanned.
 
-All other `aws_kms_*` types fail closed. Other resources' KMS actions are left out (previously `kms:*` writes from pike data were allowed on any key). So a resource that encrypts with a customer key (`kms_key_id` and similar) can fail part way through the apply. Grant those KMS actions from a separate step.
+All other `aws_kms_*` types fail closed. KMS writes are never granted on any key for other resources (previously `kms:*` writes from pike data were allowed on any key). A resource that uses a customer managed key (`kms_key_id` and similar) and needs KMS writes is refused before the apply, rather than failing part way. Apply those resources with a broader role for now.
 
 ## Turning off audit logging: `--allow-audit-off ADDRESS[,ADDRESS]`
 

@@ -168,6 +168,10 @@ func Map(p *tfplan.Plan, t Target) Result {
 					case a == "iam:PassRole":
 						passRole = true
 					case guarded(a):
+						if k := customerKey(rc, op); k != "" && strings.HasPrefix(a, "kms:") && !strings.HasPrefix(a, "kms:Describe") && !strings.HasPrefix(a, "kms:List") {
+							res.Problems = append(res.Problems, Problem{rc.Address, fmt.Sprintf("uses the customer KMS key in %q, and asplanned doesn't grant %s for it yet", k, a)})
+							break
+						}
 						res.Notes = append(res.Notes, Problem{rc.Address, "left out " + a + " (never allowed on any resource)"})
 					default:
 						writes = append(writes, a)
@@ -255,12 +259,28 @@ func Map(p *tfplan.Plan, t Target) Result {
 // services must be mapped exactly; other services' resources that list these
 // actions get them left out.
 var guardedServices = map[string]string{
+	"kms":           "aws_kms_",
 	"iam":           "aws_iam_",
 	"sts":           "aws_sts_",
 	"organizations": "aws_organizations_",
 	"cloudtrail":    "aws_cloudtrail",
 	"guardduty":     "aws_guardduty_",
 	"config":        "aws_config_",
+}
+
+// customerKey returns the attribute holding a customer managed KMS key, if
+// the resource sets one. KMS actions for it aren't granted yet, so an apply
+// that needs them would fail part way; asplanned refuses up front instead.
+func customerKey(rc tfplan.ResourceChange, op tfplan.Op) string {
+	for _, k := range []string{"kms_key_id", "kms_key_arn", "kms_master_key_id", "encryption_key", "kms_key"} {
+		if v, ok := rc.Value(op, k); ok && v != "" {
+			return k
+		}
+		if rc.Change.AfterUnknown[k] == true {
+			return k
+		}
+	}
+	return ""
 }
 
 // guarded reports whether an action may not be granted on any resource.
@@ -667,10 +687,10 @@ var mappers = map[string]mapper{
 		update: []string{"iam:PutRolePolicy"},
 		delete: []string{"iam:DeleteRolePolicy"},
 		arns: func(c ctx) ([]string, error) {
-			// The "role" attribute is the role's name. Inline policies on roles
-			// with a non-default path aren't handled yet.
-			a, err := c.roleARN("role")
-			return []string{a}, err
+			// The "role" attribute is the role's name; iamEntityARNs finds its
+			// path from the plan (or the role's current path).
+			_, arns, err := c.iamEntityARNs("role", "role")
+			return arns, err
 		},
 	},
 	"aws_iam_policy": {
@@ -842,7 +862,7 @@ var mappers = map[string]mapper{
 	"aws_iam_role_policy_attachment": {
 		arns: func(c ctx) ([]string, error) { return nil, nil }, // all grants come from extra
 		extra: func(c ctx) ([]Grant, error) {
-			role, err := c.roleARN("role")
+			_, roles, err := c.iamEntityARNs("role", "role")
 			if err != nil {
 				return nil, err
 			}
@@ -856,7 +876,7 @@ var mappers = map[string]mapper{
 			}
 			return []Grant{{
 				Actions:   []string{act},
-				Resources: []string{role},
+				Resources: roles,
 				Condition: map[string]map[string][]string{"ArnEquals": {"iam:PolicyARN": {policyARN}}},
 			}}, nil
 		},
