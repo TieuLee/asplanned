@@ -42,7 +42,26 @@ func New(cred azcore.TokenCredential) *Client {
 	return &Client{cred: cred, http: &http.Client{Timeout: time.Minute}}
 }
 
+// do sends one request, retrying network errors and 429/5xx responses: every
+// request asplanned makes (PUT with a fixed ID, GET, DELETE) is idempotent.
 func (c *Client) do(ctx context.Context, method, path string, body, out any) (int, error) {
+	var code int
+	var err error
+	for attempt := 0; attempt < 5; attempt++ {
+		if attempt > 0 {
+			if serr := sleep(ctx, time.Duration(attempt*attempt)*2*time.Second); serr != nil {
+				return code, serr
+			}
+		}
+		code, err = c.once(ctx, method, path, body, out)
+		if err == nil || ctx.Err() != nil || (code != 0 && code != http.StatusTooManyRequests && code < 500) {
+			return code, err
+		}
+	}
+	return code, err
+}
+
+func (c *Client) once(ctx context.Context, method, path string, body, out any) (int, error) {
 	tok, err := c.cred.GetToken(ctx, policy.TokenRequestOptions{Scopes: []string{"https://management.azure.com/.default"}})
 	if err != nil {
 		return 0, err
@@ -205,15 +224,19 @@ func (c *Client) Grant(ctx context.Context, runID, principal string, scopes map[
 		rd.Properties.Permissions = []permission{{Actions: scopes[scope], NotActions: []string{}}}
 		rd.Properties.AssignableScopes = []string{scope}
 		rdID := scope + "/providers/Microsoft.Authorization/roleDefinitions/" + newGUID()
+		// Record IDs before creating them: a request that fails on the way
+		// back may still have succeeded, and Revoke must remove it (deleting
+		// something that doesn't exist is fine).
+		g.Roles = append(g.Roles, rdID)
 		if _, err := c.do(ctx, http.MethodPut, rdID, rd, nil); err != nil {
 			return g, err
 		}
-		g.Roles = append(g.Roles, rdID)
 		var ra roleAssignment
 		ra.Properties.RoleDefinitionID = "/subscriptions/" + subscriptionOf(scope) + "/providers/Microsoft.Authorization/roleDefinitions/" + rdID[strings.LastIndex(rdID, "/")+1:]
 		ra.Properties.PrincipalID = principal
 		ra.Properties.PrincipalType = "ServicePrincipal"
 		raID := scope + "/providers/Microsoft.Authorization/roleAssignments/" + newGUID()
+		g.Assignments = append(g.Assignments, raID)
 		// A new role definition can take a few seconds to be usable.
 		deadline := time.Now().Add(2 * time.Minute)
 		for {
@@ -228,7 +251,6 @@ func (c *Client) Grant(ctx context.Context, runID, principal string, scopes map[
 				return g, err
 			}
 		}
-		g.Assignments = append(g.Assignments, raID)
 	}
 	return g, nil
 }
