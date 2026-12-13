@@ -71,7 +71,6 @@ type Result struct {
 	// Sensitive types (sensitive.go): what asplanned must check with
 	// Azure before and after the run.
 	RoleAssignments []RoleAssignment
-	Vaults          []Vault
 	Accounts        []Account
 }
 
@@ -191,7 +190,9 @@ func Unsupported() map[string]string {
 			out[k] = t.No
 		}
 	}
-	out["azurerm_role_definition"] = "Azure can't limit roleDefinitions/write to the planned actions, and a changed role changes every assignment of it"
+	for k, why := range refused {
+		out[k] = why
+	}
 	return out
 }
 
@@ -467,7 +468,7 @@ func Map(p *tfplan.Plan, t Target) Result {
 		}
 	}
 
-	m := &mapper{p: p, t: t, res: &res, created: created, groups: groups, vaults: map[string]*Vault{}, accounts: map[string]*Account{},
+	m := &mapper{p: p, t: t, res: &res, created: created, groups: groups, accounts: map[string]*Account{},
 		add: add, problem: problem, setTier: setTier, scopeFor: scopeFor, check: check}
 	// refs grants what a resource's links to other resources need.
 	m.refs = func(rc tfplan.ResourceChange, a armID) {
@@ -608,11 +609,11 @@ func Map(p *tfplan.Plan, t Target) Result {
 		res.Accounts = append(res.Accounts, *a)
 	}
 	sort.Slice(res.Accounts, func(i, j int) bool { return res.Accounts[i].ID < res.Accounts[j].ID })
-	// A grant on a whole group reaches a vault or account the plan only
+	// A grant on a whole group reaches an account the plan only
 	// deletes, before it is deleted: for these types, only resources the
 	// plan writes count as covered.
 	for i, c := range res.Checks {
-		if !strings.EqualFold(c.Type, vaultType) && !strings.EqualFold(c.Type, storageType) {
+		if !strings.EqualFold(c.Type, storageType) {
 			continue
 		}
 		allowed := map[string]bool{}
@@ -623,10 +624,6 @@ func Map(p *tfplan.Plan, t Target) Result {
 		}
 		res.Checks[i].Allowed = allowed
 	}
-	for _, v := range m.vaults {
-		res.Vaults = append(res.Vaults, *v)
-	}
-	sort.Slice(res.Vaults, func(i, j int) bool { return res.Vaults[i].ID < res.Vaults[j].ID })
 	for g := range groups {
 		if creatingGroups[strings.ToLower(g)] {
 			res.Problems = append(res.Problems, Problem{g, "this plan creates the resource group and resources in it; asplanned can only grant on a resource group that already exists, so apply the resource group first"})

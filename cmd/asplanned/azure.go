@@ -36,7 +36,6 @@ func cmdExecAzure(args []string) error {
 	githubOIDC := fs.Bool("github-oidc", false, "sign in as the apply identity with a GitHub Actions OIDC token")
 	dryRun := fs.Bool("dry-run", false, "print the role assignments and stop")
 	wait := fs.Duration("wait", 10*time.Minute, "how long to wait for role assignments to take effect")
-	allowVaultWrites := fs.Bool("allow-key-vault-writes", false, "let the plan write existing Key Vaults (properties or access policies); during the run the apply identity could reach their secrets")
 	allowPrivileged := fs.Bool("allow-privileged-role-assignments", false, "let the plan assign roles that can change access control (Owner, User Access Administrator, Role Based Access Control Administrator, or any role allowing a Microsoft.Authorization write)")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -155,7 +154,7 @@ func cmdExecAzure(args []string) error {
 	if err := granter.Check(ctx, res.Checks); err != nil {
 		return fmt.Errorf("refusing to grant:\n%w", err)
 	}
-	opts := azsens.Options{Subscription: *sub, ApplyPrincipal: principal, ApplyClientID: *clientID, AllowPrivileged: *allowPrivileged, AllowVaultWrites: *allowVaultWrites}
+	opts := azsens.Options{Subscription: *sub, ApplyPrincipal: principal, ApplyClientID: *clientID, AllowPrivileged: *allowPrivileged}
 	chk, problems, err := azsens.Vet(ctx, granter, res, opts)
 	if err != nil {
 		return err
@@ -174,7 +173,7 @@ func cmdExecAzure(args []string) error {
 
 	// Read access before anything is granted, so nothing done with the
 	// grants can be taken for how things were.
-	sensitive := len(chk.RoleAssignments) > 0 || len(chk.Vaults) > 0 || len(chk.Accounts) > 0 || len(chk.Groups) > 0
+	sensitive := len(chk.RoleAssignments) > 0 || len(chk.Accounts) > 0 || len(chk.Groups) > 0
 	var before *azsens.Snapshot
 	if sensitive {
 		if before, err = azsens.Take(ctx, granter, chk); err != nil {
@@ -262,9 +261,6 @@ func printAzureSensitive(res azmap.Result) {
 			role = fmt.Sprintf("%q (looked up before the run)", ra.RoleName)
 		}
 		fmt.Fprintf(os.Stderr, "  role assignment %s: %s role %s for principal %s at %s\n", ra.Address, ra.Op, role, ra.Principal, ra.Scope)
-	}
-	for _, v := range res.Vaults {
-		fmt.Fprintf(os.Stderr, "  key vault %s: %d access policies set, %d removed by the plan; checked after the apply\n", v.ID, len(v.Allowed), len(v.Removable))
 	}
 	for _, g := range res.Grants {
 		for _, a := range g.Actions {

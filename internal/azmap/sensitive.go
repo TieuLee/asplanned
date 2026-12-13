@@ -1,13 +1,13 @@
 package azmap
 
-// Sensitive types: role assignments, Key Vaults and their access policies,
-// storage accounts, and the use of user-assigned managed identities. The
+// Sensitive types: role assignments, storage accounts, and the use of
+// user-assigned managed identities. The
 // generic table refuses them because each can give someone access the plan
 // doesn't show. They are mapped by hand here, and each comes with what
 // asplanned must check with Azure before the run (Checks, the role
 // assignments' role definitions) and after it (RoleAssignments,
-// Vaults): see
-// internal/azsens. Creates granted on a whole resource group go through
+// Accounts): see internal/azsens. Role definitions and Key Vault are
+// refused (refused). Creates granted on a whole resource group go through
 // Map's Checks: the group must hold no other resource of the type.
 
 import (
@@ -23,7 +23,6 @@ import (
 
 const (
 	roleAssignmentType = "Microsoft.Authorization/roleAssignments"
-	vaultType          = "Microsoft.KeyVault/vaults"
 	storageType        = "Microsoft.Storage/storageAccounts"
 	// AssignIdentity lets a resource use a user-assigned identity. Granted
 	// only on exactly the identities the plan's resources refer to.
@@ -51,54 +50,6 @@ type RoleAssignment struct {
 	PrincipalType  string
 	Condition      string // the assignment's own ABAC condition, if any
 	ConditionVer   string
-}
-
-// AccessPolicy is one Key Vault access policy.
-type AccessPolicy struct {
-	TenantID, ObjectID, ApplicationID    string
-	Keys, Secrets, Certificates, Storage []string
-}
-
-// Key identifies the policy within a vault, as Azure does.
-func (a AccessPolicy) Key() string {
-	return strings.ToLower(a.TenantID + "/" + a.ObjectID + "/" + a.ApplicationID)
-}
-
-// Perms is the policy's permissions, normalised for comparison.
-func (a AccessPolicy) Perms() string {
-	f := func(l []string) string {
-		c := make([]string, len(l))
-		for i, s := range l {
-			c[i] = strings.ToLower(s)
-		}
-		sort.Strings(c)
-		return strings.Join(c, ",")
-	}
-	return "keys=" + f(a.Keys) + ";secrets=" + f(a.Secrets) + ";certificates=" + f(a.Certificates) + ";storage=" + f(a.Storage)
-}
-
-// Vault is a Key Vault the plan creates or changes, with the access policy
-// changes the plan allows. asplanned compares the vault before and after the
-// run and fails on any other change to who can reach its data.
-type Vault struct {
-	ID      string
-	Created bool
-	Deleted bool
-	// Existing: the plan writes a vault that exists before the run (its
-	// properties or access policies). Azure can't limit such a write to the
-	// planned policies, so anything running as the apply identity could
-	// give itself access to the vault's secrets for the length of the run.
-	Existing bool
-	// Settings are the planned values of the vault's other access settings
-	// (ARM property paths), compared after the run.
-	Settings map[string]string
-	// RBAC is the planned enableRbacAuthorization when the plan writes the
-	// vault itself.
-	RBAC *bool
-	// Allowed: for each policy key the plan sets, the permissions it sets.
-	Allowed map[string]AccessPolicy
-	// Removable: policy keys the plan removes.
-	Removable map[string]bool
 }
 
 // Account is a storage account the plan creates, changes or deletes, with
@@ -152,19 +103,6 @@ func settings(kv map[string]string) map[string]string {
 	return out
 }
 
-// vaultSettings and accountSettings are the settings asplanned compares
-// after the run, by ARM property path: each can open a vault's or an
-// account's data to more people.
-func vaultSettings(after map[string]any) map[string]string {
-	return settings(map[string]string{
-		"enabledForDeployment":         boolStr(after["enabled_for_deployment"]),
-		"enabledForTemplateDeployment": boolStr(after["enabled_for_template_deployment"]),
-		"enabledForDiskEncryption":     boolStr(after["enabled_for_disk_encryption"]),
-		"publicNetworkAccess":          onOff(after["public_network_access_enabled"]),
-		"networkAcls.defaultAction":    str(first(after, "network_acls", "default_action")),
-	})
-}
-
 func accountSettings(after map[string]any) map[string]string {
 	return settings(map[string]string{
 		"allowBlobPublicAccess":     boolStr(after["allow_nested_items_to_be_public"]),
@@ -189,7 +127,6 @@ type mapper struct {
 	res      *Result
 	created  map[string]bool
 	groups   map[string]bool
-	vaults   map[string]*Vault
 	accounts map[string]*Account
 	add      func(addr, scope string, actions ...string) bool
 	problem  func(addr, format string, args ...any)
@@ -202,23 +139,26 @@ type mapper struct {
 // sensitive maps the types handled here. Each handler is given every
 // managed change of its type.
 var sensitive = map[string]func(m *mapper, rc tfplan.ResourceChange){
-	"azurerm_role_assignment":         (*mapper).roleAssignment,
-	"azurerm_role_definition":         (*mapper).roleDefinition,
-	"azurerm_key_vault":               (*mapper).keyVault,
-	"azurerm_key_vault_access_policy": (*mapper).accessPolicy,
-	"azurerm_storage_account":         (*mapper).storageAccount,
+	"azurerm_role_assignment": (*mapper).roleAssignment,
+	"azurerm_storage_account": (*mapper).storageAccount,
 }
 
 // SensitiveTypes lists the types mapped by hand, which Supported includes.
 func SensitiveTypes() []string {
 	var s []string
 	for k := range sensitive {
-		if k != "azurerm_role_definition" {
+		if refused[k] == "" {
 			s = append(s, k)
 		}
 	}
 	sort.Strings(s)
 	return s
+}
+
+func init() {
+	for k := range refused {
+		sensitive[k] = (*mapper).refuse
+	}
 }
 
 // addExact grants actions the generic rules never grant, on a scope the
@@ -425,13 +365,32 @@ func (m *mapper) roleAssignment(rc tfplan.ResourceChange) {
 	}
 }
 
-func (m *mapper) roleDefinition(rc tfplan.ResourceChange) {
+// refused lists sensitive types asplanned stops the run for, with why.
+var refused = map[string]string{
 	// A custom role is a set of actions that anyone with roleAssignments/
 	// write anywhere in its assignable scopes can hand out, and an update
 	// changes every existing assignment of it at once. Azure has no
 	// condition that limits roleDefinitions/write to particular actions, so
 	// a grant can't be bounded to the planned definition's content.
-	m.problem(rc.Address, "azurerm_role_definition is not supported: Azure can't limit roleDefinitions/write to the planned actions, and a changed role changes every assignment of it; create custom roles outside asplanned")
+	"azurerm_role_definition": "Azure can't limit roleDefinitions/write to the planned actions, and a changed role changes every assignment of it; create custom roles outside asplanned",
+	// vaults/write and vaults/accessPolicies/write can't be limited to
+	// particular object IDs, so a run that may write a vault can give
+	// itself access to its secrets; keys, secrets and certificates are data
+	// plane. Not yet supported until that is designed and tested live.
+	"azurerm_key_vault":                         keyVaultNo,
+	"azurerm_key_vault_access_policy":           keyVaultNo,
+	"azurerm_key_vault_key":                     keyVaultNo,
+	"azurerm_key_vault_secret":                  keyVaultNo,
+	"azurerm_key_vault_certificate":             keyVaultNo,
+	"azurerm_key_vault_certificate_contacts":    keyVaultNo,
+	"azurerm_key_vault_certificate_issuer":      keyVaultNo,
+	"azurerm_key_vault_managed_storage_account": keyVaultNo,
+}
+
+const keyVaultNo = "Key Vault isn't supported yet: Azure can't limit a vault or access policy write to the planned access policies, so the run could give itself access to the vault's secrets, and keys, secrets and certificates are data plane; manage Key Vault outside asplanned"
+
+func (m *mapper) refuse(rc tfplan.ResourceChange) {
+	m.problem(rc.Address, "%s is not supported: %s", rc.Type, refused[rc.Type])
 }
 
 // providerFeature reads features.<block>.<attr> from every azurerm provider
@@ -490,7 +449,6 @@ func featureFalse(p *tfplan.Plan, block, attr string) bool {
 // handTypes are the sensitive types whose IDs Map works out itself, for
 // references to them and for knowing what a plan creates.
 var handTypes = map[string]string{
-	"azurerm_key_vault":       vaultType,
 	"azurerm_storage_account": storageType,
 }
 
@@ -561,197 +519,6 @@ func (m *mapper) createOrExact(rc tfplan.ResourceChange, op tfplan.Op, arm strin
 		m.refs(rc, a)
 	}
 	return a, true
-}
-
-// policies reads access policies from a list of policy objects, as both
-// azurerm_key_vault's access_policy and azurerm_key_vault_access_policy
-// spell them.
-func policyFrom(v map[string]any) AccessPolicy {
-	str := func(k string) string { s, _ := v[k].(string); return s }
-	list := func(k string) []string {
-		var out []string
-		l, _ := v[k].([]any)
-		for _, e := range l {
-			if s, ok := e.(string); ok {
-				out = append(out, s)
-			}
-		}
-		return out
-	}
-	return AccessPolicy{
-		TenantID: str("tenant_id"), ObjectID: str("object_id"), ApplicationID: str("application_id"),
-		Keys: list("key_permissions"), Secrets: list("secret_permissions"),
-		Certificates: list("certificate_permissions"), Storage: list("storage_permissions"),
-	}
-}
-
-func inlinePolicies(vals map[string]any) []AccessPolicy {
-	var out []AccessPolicy
-	l, _ := vals["access_policy"].([]any)
-	for _, e := range l {
-		if mp, ok := e.(map[string]any); ok {
-			out = append(out, policyFrom(mp))
-		}
-	}
-	return out
-}
-
-func (m *mapper) vault(id string) *Vault {
-	k := strings.ToLower(id)
-	if m.vaults[k] == nil {
-		m.vaults[k] = &Vault{ID: id, Allowed: map[string]AccessPolicy{}, Removable: map[string]bool{}}
-	}
-	return m.vaults[k]
-}
-
-func (m *mapper) allow(addr string, v *Vault, ap AccessPolicy) bool {
-	if !IsGUID(ap.TenantID) || !IsGUID(ap.ObjectID) || (ap.ApplicationID != "" && !IsGUID(ap.ApplicationID)) {
-		m.problem(addr, "access policy for object %q has a tenant, object or application ID that isn't a GUID", ap.ObjectID)
-		return false
-	}
-	if old, ok := v.Allowed[ap.Key()]; ok && old.Perms() != ap.Perms() {
-		m.problem(addr, "the plan sets two different access policies for object %s on %s", ap.ObjectID, v.ID)
-		return false
-	}
-	v.Allowed[ap.Key()] = ap
-	return true
-}
-
-func (m *mapper) keyVault(rc tfplan.ResourceChange) {
-	addr := rc.Address
-	for _, op := range rc.Change.Ops() {
-		if op != tfplan.OpDelete {
-			// Unknown and not in the configuration: the provider leaves the
-			// vault's policies to azurerm_key_vault_access_policy, and the
-			// after-run check compares them with the plan.
-			if anyUnknown(rc.Change.AfterUnknown["access_policy"]) && configures(m.p, rc, "access_policy") {
-				m.problem(addr, "its access policies are not known until apply, so asplanned can't check who they give access to")
-				return
-			}
-			if l, _ := rc.Change.After["contact"].([]any); len(l) > 0 {
-				m.problem(addr, "contact uses the Key Vault data plane; use azurerm_key_vault_certificate_contacts outside asplanned")
-				return
-			}
-		}
-		a, ok := m.createOrExact(rc, op, vaultType, []string{vaultType + "/write"})
-		if !ok {
-			return
-		}
-		v := m.vault(a.String())
-		switch op {
-		case tfplan.OpDelete:
-			v.Deleted = true
-			// The provider purges a deleted vault unless purge protection
-			// is on or the provider is told not to. Purge is granted on
-			// exactly this vault's deleted-vault entry, which Azure accepts
-			// as a role assignment scope.
-			pp, _ := rc.Change.Before["purge_protection_enabled"].(bool)
-			loc, _ := rc.Change.Before["location"].(string)
-			if !pp && !featureFalse(m.p, "key_vault", "purge_soft_delete_on_destroy") {
-				loc = strings.ToLower(strings.ReplaceAll(loc, " ", ""))
-				if loc == "" || strings.ContainsAny(loc, "/?#%\\.") {
-					m.problem(addr, "location %q is not a location asplanned can scope a purge to", loc)
-					return
-				}
-				m.addExact(addr, "/subscriptions/"+a.sub+"/providers/Microsoft.KeyVault/locations/"+loc+"/deletedVaults/"+a.names[0],
-					"Microsoft.KeyVault/locations/deletedVaults/purge/action")
-			}
-		default:
-			if op == tfplan.OpCreate {
-				v.Created = true
-			} else {
-				v.Existing = true
-			}
-			v.Settings = vaultSettings(rc.Change.After)
-			rbac, _ := rc.Change.After["rbac_authorization_enabled"].(bool)
-			if b, ok := rc.Change.After["enable_rbac_authorization"].(bool); ok && b {
-				rbac = true
-			}
-			v.RBAC = &rbac
-			before, _ := rc.Change.Before["rbac_authorization_enabled"].(bool)
-			if b, ok := rc.Change.Before["enable_rbac_authorization"].(bool); ok && b {
-				before = true
-			}
-			if op == tfplan.OpUpdate && before && !rbac {
-				m.problem(addr, "switches the vault from Azure RBAC to access policies, which lets access policies grant its data again; asplanned doesn't grant that")
-				return
-			}
-			after := inlinePolicies(rc.Change.After)
-			for _, ap := range after {
-				if !m.allow(addr, v, ap) {
-					return
-				}
-			}
-			if op == tfplan.OpUpdate {
-				keep := map[string]bool{}
-				for _, ap := range after {
-					keep[ap.Key()] = true
-				}
-				for _, ap := range inlinePolicies(rc.Change.Before) {
-					if !keep[ap.Key()] {
-						v.Removable[ap.Key()] = true
-					}
-				}
-			}
-		}
-	}
-}
-
-func (m *mapper) accessPolicy(rc tfplan.ResourceChange) {
-	addr := rc.Address
-	for _, op := range rc.Change.Ops() {
-		src := rc.Change.After
-		if op == tfplan.OpDelete {
-			src = rc.Change.Before
-		} else if anyUnknown(rc.Change.AfterUnknown) {
-			for _, k := range []string{"tenant_id", "object_id", "application_id", "key_permissions", "secret_permissions", "certificate_permissions", "storage_permissions"} {
-				if anyUnknown(rc.Change.AfterUnknown[k]) {
-					m.problem(addr, "%q is not known until apply, so asplanned can't check who the policy gives access to", k)
-					return
-				}
-			}
-		}
-		kv, _ := src["key_vault_id"].(string)
-		a, ok := parseID(kv)
-		if !ok || !strings.EqualFold(a.Type(), vaultType) {
-			// A vault created in this plan: follow the configuration
-			// reference to its ID.
-			if v, rok := m.p.Resolve(rc, op, "key_vault_id", (ctx{m.p, rc, op, m.t}).derive); rok {
-				kv = v
-				a, ok = parseID(kv)
-			}
-		}
-		if !ok || !strings.EqualFold(a.Type(), vaultType) || !strings.EqualFold(a.sub, m.t.Subscription) {
-			m.problem(addr, "key_vault_id %q is not a Key Vault in subscription %s", kv, m.t.Subscription)
-			return
-		}
-		ap := policyFrom(src)
-		v := m.vault(a.String())
-		scope, tr := m.scopeFor(a)
-		if !m.add(addr, scope.String(), vaultType+"/accessPolicies/write") {
-			return
-		}
-		if tr != TierExact {
-			m.check(addr, scope, vaultType, "the vault is new, so accessPolicies/write is granted on every vault in the group")
-			m.setTier(addr, TierGroup)
-		} else {
-			v.Existing = true
-			m.setTier(addr, TierExact)
-		}
-		switch op {
-		case tfplan.OpDelete:
-			v.Removable[ap.Key()] = true
-		default:
-			if !m.allow(addr, v, ap) {
-				return
-			}
-			if op == tfplan.OpUpdate {
-				if b := policyFrom(rc.Change.Before); b.Key() != ap.Key() {
-					v.Removable[b.Key()] = true
-				}
-			}
-		}
-	}
 }
 
 // storageKeyAttrs are the storage account attributes that hold its keys.
@@ -919,7 +686,6 @@ func init() {
 		table.Versions = map[string]string{}
 	}
 	for t, v := range map[string]string{
-		"microsoft.keyvault/vaults":         "2023-07-01",
 		"microsoft.storage/storageaccounts": "2023-05-01",
 	} {
 		if table.Versions[t] == "" {

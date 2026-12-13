@@ -153,139 +153,6 @@ func TestRoleDefinitionFailsClosed(t *testing.T) {
 	}
 }
 
-func policy(obj string) map[string]any {
-	return map[string]any{"tenant_id": tenant, "object_id": obj, "application_id": "",
-		"key_permissions": []any{}, "secret_permissions": []any{"Get", "List"}, "certificate_permissions": []any{}, "storage_permissions": []any{}}
-}
-
-func TestKeyVaultCreate(t *testing.T) {
-	p := plan(t, rc("azurerm_key_vault", "azurerm_key_vault.v", []string{"create"}, nil,
-		map[string]any{"name": "v", "resource_group_name": "app", "location": "uksouth", "tenant_id": tenant,
-			"access_policy": []any{policy(principal)}}))
-	r := Map(p, Target{sub})
-	if len(r.Problems) > 0 {
-		t.Fatal(r.Problems)
-	}
-	noAuthz(t, r)
-	if g := grants(r); g != `[{"Scope":"`+rg+`","Actions":["Microsoft.KeyVault/vaults/write"]}]` {
-		t.Errorf("grants %s", g)
-	}
-	if len(r.Checks) != 1 || r.Checks[0].Scope != rg || r.Checks[0].Type != "Microsoft.KeyVault/vaults" {
-		t.Errorf("checks %+v", r.Checks)
-	}
-	if len(r.Vaults) != 1 || !r.Vaults[0].Created || len(r.Vaults[0].Allowed) != 1 {
-		t.Errorf("vaults %+v", r.Vaults)
-	}
-}
-
-func TestKeyVaultRefusals(t *testing.T) {
-	id := rg + "/providers/Microsoft.KeyVault/vaults/v"
-	base := func() map[string]any {
-		return map[string]any{"id": id, "name": "v", "resource_group_name": "app", "location": "uksouth", "tenant_id": tenant}
-	}
-	toPolicies := rc("azurerm_key_vault", "azurerm_key_vault.v", []string{"update"}, base(), base())
-	toPolicies.Change.Before["rbac_authorization_enabled"] = true
-	toPolicies.Change.After["rbac_authorization_enabled"] = false
-	unknown := rc("azurerm_key_vault", "azurerm_key_vault.v", []string{"create"}, nil, base())
-	unknown.Change.AfterUnknown = map[string]any{"access_policy": []any{map[string]any{"object_id": true}}}
-	contact := rc("azurerm_key_vault", "azurerm_key_vault.v", []string{"update"}, base(), base())
-	contact.Change.After["contact"] = []any{map[string]any{"email": "x@example.com"}}
-	for name, c := range map[string]tfplan.ResourceChange{"rbac to policies": toPolicies, "unknown policies": unknown, "contact": contact} {
-		if r := Map(plan(t, c), Target{sub}); len(r.Problems) == 0 {
-			t.Errorf("%s: no problem", name)
-		}
-	}
-}
-
-func TestKeyVaultDeletePurgesOnlyThatVault(t *testing.T) {
-	id := rg + "/providers/Microsoft.KeyVault/vaults/v"
-	before := map[string]any{"id": id, "name": "v", "resource_group_name": "app", "location": "UK South"}
-	r := Map(plan(t, rc("azurerm_key_vault", "azurerm_key_vault.v", []string{"delete"}, before, nil)), Target{sub})
-	g := grants(r)
-	for _, want := range []string{
-		`{"Scope":"` + id + `","Actions":["Microsoft.KeyVault/vaults/delete"]}`,
-		`{"Scope":"/subscriptions/` + sub + `/providers/Microsoft.KeyVault/locations/uksouth/deletedVaults/v","Actions":["Microsoft.KeyVault/locations/deletedVaults/purge/action"]}`,
-	} {
-		if !strings.Contains(g, want) {
-			t.Errorf("missing %s in %s", want, g)
-		}
-	}
-	p := features(plan(t, rc("azurerm_key_vault", "azurerm_key_vault.v", []string{"delete"}, before, nil)),
-		`[{"key_vault":[{"purge_soft_delete_on_destroy":{"constant_value":false}}]}]`)
-	if g := grants(Map(p, Target{sub})); strings.Contains(g, "purge") {
-		t.Errorf("purge granted though the provider won't purge: %s", g)
-	}
-	before["purge_protection_enabled"] = true
-	if g := grants(Map(plan(t, rc("azurerm_key_vault", "azurerm_key_vault.v", []string{"delete"}, before, nil)), Target{sub})); strings.Contains(g, "purge") {
-		t.Errorf("purge granted on a purge-protected vault: %s", g)
-	}
-}
-
-func TestKeyVaultUpdateTracksPolicyChanges(t *testing.T) {
-	id := rg + "/providers/Microsoft.KeyVault/vaults/v"
-	other := "22222222-2222-3333-4444-555555555555"
-	vals := func(objs ...string) map[string]any {
-		var l []any
-		for _, o := range objs {
-			l = append(l, policy(o))
-		}
-		return map[string]any{"id": id, "name": "v", "resource_group_name": "app", "location": "uksouth", "tenant_id": tenant, "access_policy": l}
-	}
-	r := Map(plan(t, rc("azurerm_key_vault", "azurerm_key_vault.v", []string{"update"}, vals(other), vals(principal))), Target{sub})
-	if len(r.Problems) > 0 {
-		t.Fatal(r.Problems)
-	}
-	v := r.Vaults[0]
-	if _, ok := v.Allowed[strings.ToLower(tenant+"/"+principal+"/")]; !ok || !v.Removable[strings.ToLower(tenant+"/"+other+"/")] || len(v.Allowed) != 1 {
-		t.Errorf("got %+v", v)
-	}
-	if g := grants(r); !strings.Contains(g, `{"Scope":"`+id+`","Actions":["Microsoft.KeyVault/vaults/write"]}`) {
-		t.Errorf("grants %s", g)
-	}
-}
-
-func TestAccessPolicyResource(t *testing.T) {
-	id := rg + "/providers/Microsoft.KeyVault/vaults/v"
-	after := policy(principal)
-	after["key_vault_id"] = id
-	r := Map(plan(t, rc("azurerm_key_vault_access_policy", "azurerm_key_vault_access_policy.p", []string{"create"}, nil, after)), Target{sub})
-	if len(r.Problems) > 0 {
-		t.Fatal(r.Problems)
-	}
-	if g := grants(r); g != `[{"Scope":"`+id+`","Actions":["Microsoft.KeyVault/vaults/accessPolicies/write"]}]` {
-		t.Errorf("grants %s", g)
-	}
-	if len(r.Vaults) != 1 || len(r.Vaults[0].Allowed) != 1 || len(r.Checks) != 0 {
-		t.Errorf("got %+v / %+v", r.Vaults, r.Checks)
-	}
-
-	// On a vault created in the same plan: the resource group, which must
-	// have no other vault.
-	newVault := rc("azurerm_key_vault", "azurerm_key_vault.v", []string{"create"}, nil,
-		map[string]any{"name": "v", "resource_group_name": "app", "location": "uksouth", "tenant_id": tenant})
-	r = Map(plan(t, newVault, rc("azurerm_key_vault_access_policy", "azurerm_key_vault_access_policy.p", []string{"create"}, nil, after)), Target{sub})
-	if len(r.Problems) > 0 {
-		t.Fatal(r.Problems)
-	}
-	if g := grants(r); strings.Contains(g, `"Scope":"`+id+`"`) {
-		t.Errorf("granted on a vault that doesn't exist yet: %s", g)
-	}
-	if len(r.Checks) != 1 || r.Checks[0].Type != "Microsoft.KeyVault/vaults" || r.Checks[0].Allowed[strings.ToLower(id)] != true {
-		t.Errorf("checks %+v", r.Checks)
-	}
-
-	unk := rc("azurerm_key_vault_access_policy", "azurerm_key_vault_access_policy.p", []string{"create"}, nil, after)
-	unk.Change.AfterUnknown = map[string]any{"object_id": true}
-	if r := Map(plan(t, unk), Target{sub}); len(r.Problems) == 0 {
-		t.Error("unknown object_id accepted")
-	}
-	bad := policy("not-a-guid")
-	bad["key_vault_id"] = id
-	if r := Map(plan(t, rc("azurerm_key_vault_access_policy", "azurerm_key_vault_access_policy.p", []string{"create"}, nil, bad)), Target{sub}); len(r.Problems) == 0 {
-		t.Error("bad object_id accepted")
-	}
-}
-
 func storage(actions []string, before map[string]any) tfplan.ResourceChange {
 	after := map[string]any{"name": "s", "resource_group_name": "app", "location": "uksouth"}
 	if before != nil {
@@ -395,44 +262,6 @@ func TestNewIdentityUseIsRefused(t *testing.T) {
 	}
 }
 
-func TestVaultExistingAndSettings(t *testing.T) {
-	id := rg + "/providers/Microsoft.KeyVault/vaults/v"
-	base := func() map[string]any {
-		return map[string]any{"id": id, "name": "v", "resource_group_name": "app", "location": "uksouth", "tenant_id": tenant,
-			"public_network_access_enabled": false}
-	}
-	upd := Map(plan(t, rc("azurerm_key_vault", "azurerm_key_vault.v", []string{"update"}, base(), base())), Target{sub})
-	if len(upd.Vaults) != 1 || !upd.Vaults[0].Existing || upd.Vaults[0].Settings["publicNetworkAccess"] != "Disabled" {
-		t.Errorf("update: %+v", upd.Vaults)
-	}
-	cr := Map(plan(t, rc("azurerm_key_vault", "azurerm_key_vault.v", []string{"create"}, nil, base())), Target{sub})
-	if len(cr.Vaults) != 1 || cr.Vaults[0].Existing || !cr.Vaults[0].Created {
-		t.Errorf("create: %+v", cr.Vaults)
-	}
-}
-
-// A vault created and another deleted in the same group: the one being
-// deleted may not count as already there, or a recovery could hide as it.
-func TestGroupCheckLeavesOutDeletedVaults(t *testing.T) {
-	gone := rg + "/providers/Microsoft.KeyVault/vaults/old"
-	p := plan(t,
-		rc("azurerm_key_vault", "azurerm_key_vault.v", []string{"create"}, nil,
-			map[string]any{"name": "v", "resource_group_name": "app", "location": "uksouth", "tenant_id": tenant}),
-		rc("azurerm_key_vault", "azurerm_key_vault.old", []string{"delete"},
-			map[string]any{"id": gone, "name": "old", "resource_group_name": "app", "location": "uksouth", "tenant_id": tenant}, nil))
-	r := Map(p, Target{sub})
-	if len(r.Problems) > 0 {
-		t.Fatal(r.Problems)
-	}
-	for _, c := range r.Checks {
-		for a := range c.Allowed {
-			if strings.EqualFold(a, gone) {
-				t.Errorf("deleted vault allowed in %+v", c)
-			}
-		}
-	}
-}
-
 func TestStorageAccountRecorded(t *testing.T) {
 	after := map[string]any{"name": "s", "resource_group_name": "app", "location": "uksouth",
 		"shared_access_key_enabled": false, "allow_nested_items_to_be_public": false}
@@ -442,5 +271,58 @@ func TestStorageAccountRecorded(t *testing.T) {
 	}
 	if len(r.Accounts) != 1 || r.Accounts[0].Settings["allowSharedKeyAccess"] != "false" || r.Accounts[0].Settings["allowBlobPublicAccess"] != "false" {
 		t.Errorf("accounts %+v", r.Accounts)
+	}
+}
+
+func TestKeyVaultFailsClosed(t *testing.T) {
+	for _, typ := range []string{"azurerm_key_vault", "azurerm_key_vault_access_policy", "azurerm_key_vault_key", "azurerm_key_vault_secret", "azurerm_key_vault_certificate"} {
+		for _, op := range []string{"create", "update", "delete"} {
+			id := rg + "/providers/Microsoft.KeyVault/vaults/v"
+			vals := map[string]any{"id": id, "name": "v", "resource_group_name": "app", "location": "uksouth", "tenant_id": tenant, "key_vault_id": id}
+			var before, after map[string]any
+			if op != "create" {
+				before = vals
+			}
+			if op != "delete" {
+				after = vals
+			}
+			r := Map(plan(t, rc(typ, typ+".x", []string{op}, before, after)), Target{sub})
+			if len(r.Problems) != 1 || !strings.Contains(r.Problems[0].Reason, "Key Vault isn't supported") || len(r.Grants) != 0 {
+				t.Errorf("%s %s: %v / %v", typ, op, r.Problems, r.Grants)
+			}
+		}
+		if Unsupported()[typ] == "" {
+			t.Errorf("%s not listed as unsupported", typ)
+		}
+	}
+}
+
+// An account created and another deleted in the same group: the one being
+// deleted may not count as already there.
+func TestGroupCheckLeavesOutDeletedAccounts(t *testing.T) {
+	gone := rg + "/providers/Microsoft.Storage/storageAccounts/old"
+	acct := func(name string) map[string]any {
+		return map[string]any{"name": name, "resource_group_name": "app", "location": "uksouth", "account_tier": "Standard", "account_replication_type": "LRS"}
+	}
+	old := acct("old")
+	old["id"] = gone
+	p := features(plan(t,
+		rc("azurerm_storage_account", "azurerm_storage_account.s", []string{"create"}, nil, acct("s")),
+		rc("azurerm_storage_account", "azurerm_storage_account.old", []string{"delete"}, old, nil)), noDataPlane)
+	r := Map(p, Target{sub})
+	if len(r.Problems) > 0 {
+		t.Fatal(r.Problems)
+	}
+	n := 0
+	for _, c := range r.Checks {
+		n++
+		for a := range c.Allowed {
+			if strings.EqualFold(a, gone) {
+				t.Errorf("deleted account allowed in %+v", c)
+			}
+		}
+	}
+	if n == 0 {
+		t.Error("no group check")
 	}
 }

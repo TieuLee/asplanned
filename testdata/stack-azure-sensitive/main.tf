@@ -47,8 +47,8 @@ variable "other" { description = "object ID the plan doesn't contain" }
 variable "apply" { description = "object ID of the apply identity" }
 variable "tenant" {}
 variable "kv" {
-  description = "include the Key Vault resources (needs Microsoft.KeyVault registered)"
-  default     = true
+  description = "include the Key Vault resources: asplanned refuses them for now, so a plan with kv=true must stop before granting"
+  default     = false
 }
 
 locals {

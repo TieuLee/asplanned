@@ -9,13 +9,11 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/geek0ps/asplanned/internal/azmap"
 	"github.com/geek0ps/asplanned/internal/azrun"
 	"github.com/geek0ps/asplanned/internal/tfplan"
 )
 
 const (
-	vaultAPI   = "2023-07-01"
 	storageAPI = "2023-05-01"
 )
 
@@ -27,8 +25,6 @@ type Snapshot struct {
 	Assignments map[string]azrun.Assignment
 	// Gone: scopes that no longer exist (their resource was deleted).
 	Gone []string
-	// Vaults: each planned vault, nil if it doesn't exist.
-	Vaults map[string]*VaultState
 	// Accounts: each planned storage account's access settings, nil if it
 	// doesn't exist.
 	Accounts map[string]map[string]string
@@ -37,17 +33,9 @@ type Snapshot struct {
 	InGroups map[string]map[string]bool
 }
 
-// VaultState is the part of a Key Vault that says who can reach its data.
-type VaultState struct {
-	RBAC     bool
-	Policies map[string]azmap.AccessPolicy
-	Settings map[string]string
-}
-
 // Settings compared after the run, by ARM property path (under
 // properties). azmap records the plan's values for them.
 var (
-	vaultSettings   = []string{"enabledForDeployment", "enabledForTemplateDeployment", "enabledForDiskEncryption", "publicNetworkAccess", "networkAcls.defaultAction"}
 	accountSettings = []string{"allowBlobPublicAccess", "allowSharedKeyAccess", "publicNetworkAccess", "networkAcls.defaultAction", "isLocalUserEnabled", "isSftpEnabled", "azureFilesIdentityBasedAuthentication.defaultSharePermission"}
 )
 
@@ -73,26 +61,9 @@ func readSettings(raw json.RawMessage, paths []string) map[string]string {
 	return out
 }
 
-type vaultJSON struct {
-	Properties struct {
-		EnableRbacAuthorization bool `json:"enableRbacAuthorization"`
-		AccessPolicies          []struct {
-			TenantID      string `json:"tenantId"`
-			ObjectID      string `json:"objectId"`
-			ApplicationID string `json:"applicationId"`
-			Permissions   struct {
-				Keys         []string `json:"keys"`
-				Secrets      []string `json:"secrets"`
-				Certificates []string `json:"certificates"`
-				Storage      []string `json:"storage"`
-			} `json:"permissions"`
-		} `json:"accessPolicies"`
-	} `json:"properties"`
-}
-
 // Take reads the state the checked plan can change, as the granter.
 func Take(ctx context.Context, api API, chk *Checked) (*Snapshot, error) {
-	s := &Snapshot{Assignments: map[string]azrun.Assignment{}, Vaults: map[string]*VaultState{},
+	s := &Snapshot{Assignments: map[string]azrun.Assignment{},
 		Accounts: map[string]map[string]string{}, InGroups: map[string]map[string]bool{}}
 	seen := map[string]bool{}
 	for _, ra := range chk.RoleAssignments {
@@ -113,29 +84,6 @@ func Take(ctx context.Context, api API, chk *Checked) (*Snapshot, error) {
 			s.Assignments[strings.ToLower(a.ID)] = a
 		}
 	}
-	for _, v := range chk.Vaults {
-		var raw json.RawMessage
-		code, err := api.Get(ctx, v.ID+"?api-version="+vaultAPI, &raw)
-		if err != nil {
-			return nil, fmt.Errorf("reading %s: %w", v.ID, err)
-		}
-		if code == http.StatusNotFound {
-			s.Vaults[strings.ToLower(v.ID)] = nil
-			continue
-		}
-		var vj vaultJSON
-		if err := json.Unmarshal(raw, &vj); err != nil {
-			return nil, fmt.Errorf("reading %s: %w", v.ID, err)
-		}
-		st := &VaultState{RBAC: vj.Properties.EnableRbacAuthorization, Policies: map[string]azmap.AccessPolicy{},
-			Settings: readSettings(raw, vaultSettings)}
-		for _, p := range vj.Properties.AccessPolicies {
-			ap := azmap.AccessPolicy{TenantID: p.TenantID, ObjectID: p.ObjectID, ApplicationID: p.ApplicationID,
-				Keys: p.Permissions.Keys, Secrets: p.Permissions.Secrets, Certificates: p.Permissions.Certificates, Storage: p.Permissions.Storage}
-			st.Policies[ap.Key()] = ap
-		}
-		s.Vaults[strings.ToLower(v.ID)] = st
-	}
 	for _, a := range chk.Accounts {
 		var raw json.RawMessage
 		code, err := api.Get(ctx, a.ID+"?api-version="+storageAPI, &raw)
@@ -149,9 +97,9 @@ func Take(ctx context.Context, api API, chk *Checked) (*Snapshot, error) {
 		s.Accounts[strings.ToLower(a.ID)] = readSettings(raw, accountSettings)
 	}
 	for typ, groups := range chk.Groups {
-		v := vaultAPI
-		if typ == storageType {
-			v = storageAPI
+		v := storageAPI
+		if typ != storageType {
+			return nil, fmt.Errorf("no list version for %s", typ)
 		}
 		ns, rest, _ := strings.Cut(typ, "/")
 		for _, g := range groups {
@@ -307,60 +255,6 @@ func Verify(before, after *Snapshot, chk *Checked, ours []string, o Options) []s
 		}
 	}
 
-	for _, v := range chk.Vaults {
-		k := strings.ToLower(v.ID)
-		b, a := before.Vaults[k], after.Vaults[k]
-		if a == nil {
-			continue // deleted, or never created: nobody can reach its data
-		}
-		if b == nil {
-			b = &VaultState{RBAC: a.RBAC, Policies: map[string]azmap.AccessPolicy{}}
-			if v.RBAC != nil {
-				b.RBAC = *v.RBAC
-			}
-		}
-		if a.RBAC != b.RBAC && (v.RBAC == nil || *v.RBAC != a.RBAC || !a.RBAC) {
-			out = append(out, fmt.Sprintf("%s: enableRbacAuthorization changed from %t to %t, which the plan doesn't contain", v.ID, b.RBAC, a.RBAC))
-		}
-		var keys []string
-		for key := range a.Policies {
-			keys = append(keys, key)
-		}
-		sort.Strings(keys)
-		for _, key := range keys {
-			ap := a.Policies[key]
-			if strings.EqualFold(ap.ObjectID, o.ApplyPrincipal) || (o.ApplyClientID != "" && strings.EqualFold(ap.ApplicationID, o.ApplyClientID)) {
-				out = append(out, fmt.Sprintf("%s: an access policy gives the apply identity access (%s)", v.ID, ap.Perms()))
-			}
-			if old, ok := b.Policies[key]; ok && old.Perms() == ap.Perms() {
-				continue
-			}
-			if want, ok := v.Allowed[key]; ok && want.Perms() == ap.Perms() {
-				continue
-			}
-			out = append(out, fmt.Sprintf("%s: access policy for object %s not in the plan (%s)", v.ID, ap.ObjectID, ap.Perms()))
-		}
-		keys = keys[:0]
-		for key := range b.Policies {
-			keys = append(keys, key)
-		}
-		sort.Strings(keys)
-		for _, key := range keys {
-			if _, ok := a.Policies[key]; !ok && !v.Removable[key] {
-				out = append(out, fmt.Sprintf("%s: access policy for object %s removed but not in the plan", v.ID, b.Policies[key].ObjectID))
-			}
-		}
-	}
-	for _, v := range chk.Vaults {
-		k := strings.ToLower(v.ID)
-		if a := after.Vaults[k]; a != nil {
-			var b map[string]string
-			if bs := before.Vaults[k]; bs != nil {
-				b = bs.Settings
-			}
-			out = append(out, compareSettings(v.ID, b, a.Settings, v.Settings)...)
-		}
-	}
 	for _, acc := range chk.Accounts {
 		k := strings.ToLower(acc.ID)
 		if a := after.Accounts[k]; a != nil {
@@ -368,9 +262,6 @@ func Verify(before, after *Snapshot, chk *Checked, ours []string, o Options) []s
 		}
 	}
 	planned := map[string]bool{}
-	for _, v := range chk.Vaults {
-		planned[strings.ToLower(v.ID)] = true
-	}
 	for _, a := range chk.Accounts {
 		planned[strings.ToLower(a.ID)] = true
 	}

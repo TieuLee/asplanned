@@ -155,23 +155,13 @@ func TestConditionKeepsPairsTogether(t *testing.T) {
 	}
 }
 
-func TestVetVaultSelf(t *testing.T) {
-	f := defs()
-	v := azmap.Vault{ID: rg + "/providers/Microsoft.KeyVault/vaults/v", Allowed: map[string]azmap.AccessPolicy{}}
-	ap := azmap.AccessPolicy{TenantID: tenant, ObjectID: apply, Secrets: []string{"Get"}}
-	v.Allowed[ap.Key()] = ap
-	if _, problems, _ := Vet(context.Background(), f, azmap.Result{Vaults: []azmap.Vault{v}}, opts()); len(problems) != 1 {
-		t.Errorf("policy for the apply identity: %v", problems)
-	}
-}
-
 func assignment(id, roleGUID, principal string) azrun.Assignment {
 	return azrun.Assignment{ID: rg + "/providers/Microsoft.Authorization/roleAssignments/" + id, Scope: rg,
 		RoleDefinitionID: "/subscriptions/" + sub + "/providers/Microsoft.Authorization/roleDefinitions/" + roleGUID, PrincipalID: principal}
 }
 
 func snap(as ...azrun.Assignment) *Snapshot {
-	s := &Snapshot{Assignments: map[string]azrun.Assignment{}, Vaults: map[string]*VaultState{}}
+	s := &Snapshot{Assignments: map[string]azrun.Assignment{}}
 	for _, a := range as {
 		s.Assignments[strings.ToLower(a.ID)] = a
 	}
@@ -232,80 +222,6 @@ func TestVerifyRoleAssignments(t *testing.T) {
 	del := &Checked{RoleAssignments: []azmap.RoleAssignment{{Op: tfplan.OpDelete, ID: existing.ID, Scope: rg, RoleDefinition: contrib, Principal: existing.PrincipalID}}}
 	if f := Verify(before, snap(ours), del, []string{ours.ID}, opts()); len(f) != 0 {
 		t.Errorf("planned delete: %v", f)
-	}
-}
-
-func TestVerifyVaults(t *testing.T) {
-	id := rg + "/providers/Microsoft.KeyVault/vaults/v"
-	planned := azmap.AccessPolicy{TenantID: tenant, ObjectID: target, Secrets: []string{"Get", "List"}}
-	old := azmap.AccessPolicy{TenantID: tenant, ObjectID: "12121212-0000-0000-0000-000000000000", Keys: []string{"Get"}}
-	v := azmap.Vault{ID: id, Allowed: map[string]azmap.AccessPolicy{planned.Key(): planned}, Removable: map[string]bool{}}
-	chk := &Checked{Vaults: []azmap.Vault{v}}
-	state := func(rbac bool, aps ...azmap.AccessPolicy) *Snapshot {
-		s := snap()
-		st := &VaultState{RBAC: rbac, Policies: map[string]azmap.AccessPolicy{}}
-		for _, ap := range aps {
-			st.Policies[ap.Key()] = ap
-		}
-		s.Vaults[strings.ToLower(id)] = st
-		return s
-	}
-	upper := planned
-	upper.Secrets = []string{"list", "get"}
-	if f := Verify(state(false, old), state(false, old, upper), chk, nil, opts()); len(f) != 0 {
-		t.Errorf("planned policy: %v", f)
-	}
-	more := planned
-	more.Secrets = []string{"Get", "List", "Set"}
-	if f := Verify(state(false, old), state(false, old, more), chk, nil, opts()); len(f) != 1 {
-		t.Errorf("wider policy: %v", f)
-	}
-	self := azmap.AccessPolicy{TenantID: tenant, ObjectID: apply, Secrets: []string{"Get"}}
-	if f := Verify(state(false, old), state(false, old, planned, self), chk, nil, opts()); len(f) != 2 {
-		t.Errorf("self: %v", f)
-	}
-	if f := Verify(state(false, old), state(false, planned), chk, nil, opts()); len(f) != 1 {
-		t.Errorf("unplanned removal: %v", f)
-	}
-	if f := Verify(state(true, old), state(false, old, planned), chk, nil, opts()); len(f) != 1 {
-		t.Errorf("rbac to policies: %v", f)
-	}
-	// A new vault: every policy must be planned.
-	empty := snap()
-	empty.Vaults[strings.ToLower(id)] = nil
-	if f := Verify(empty, state(false, planned, old), chk, nil, opts()); len(f) != 1 {
-		t.Errorf("new vault: %v", f)
-	}
-}
-
-func TestVetExistingVaultNeedsTheFlag(t *testing.T) {
-	v := azmap.Vault{ID: rg + "/providers/Microsoft.KeyVault/vaults/v", Existing: true}
-	res := azmap.Result{Vaults: []azmap.Vault{v}}
-	if _, problems, _ := Vet(context.Background(), defs(), res, opts()); len(problems) != 1 {
-		t.Errorf("without the flag: %v", problems)
-	}
-	o := opts()
-	o.AllowVaultWrites = true
-	if _, problems, err := Vet(context.Background(), defs(), res, o); len(problems) != 0 || err != nil {
-		t.Errorf("with the flag: %v %v", problems, err)
-	}
-}
-
-func TestVetRefusesSoftDeletedVaultInGroup(t *testing.T) {
-	res := azmap.Result{Checks: []azmap.Check{{Type: "Microsoft.KeyVault/vaults", Scope: rg}}}
-	list := "/subscriptions/" + sub + "/providers/Microsoft.KeyVault/deletedVaults"
-	f := defs()
-	f.get[list] = `{"value":[{"properties":{"vaultId":"` + rg + `/providers/Microsoft.KeyVault/vaults/old"}}]}`
-	if _, problems, _ := Vet(context.Background(), f, res, opts()); len(problems) != 1 {
-		t.Errorf("deleted vault in the group: %v", problems)
-	}
-	f.get[list] = `{"value":[{"properties":{"vaultId":"/subscriptions/` + sub + `/resourceGroups/other/providers/Microsoft.KeyVault/vaults/old"}}]}`
-	if chk, problems, err := Vet(context.Background(), f, res, opts()); len(problems) != 0 || err != nil || len(chk.Groups["microsoft.keyvault/vaults"]) != 1 {
-		t.Errorf("deleted vault elsewhere: %v %v", problems, err)
-	}
-	delete(f.get, list)
-	if _, _, err := Vet(context.Background(), f, res, opts()); err == nil {
-		t.Error("an unreadable deleted-vault list must stop the run")
 	}
 }
 

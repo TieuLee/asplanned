@@ -169,9 +169,9 @@ func TestHandMappedTypes(t *testing.T) {
 func TestSensitiveTypesFailClosed(t *testing.T) {
 	for _, typ := range []string{
 		// Sensitive types mapped by hand (sensitive.go) still refuse a plan
-		// that lacks what they need; azurerm_key_vault is tested there.
+		// that lacks what they need.
 		"azurerm_role_assignment", "azurerm_role_definition", "azurerm_key_vault_access_policy",
-		"azurerm_key_vault_secret", "azurerm_federated_identity_credential", "azurerm_storage_account",
+		"azurerm_key_vault_secret", "azurerm_federated_identity_credential", "azurerm_storage_account", "azurerm_key_vault", "azurerm_key_vault_key",
 		"azurerm_storage_container", "azurerm_management_lock", "azurerm_resource_group_policy_assignment",
 		"azurerm_cosmosdb_sql_role_assignment", "azurerm_resource_group_template_deployment",
 		// Found in review: a resource group's ID, settings stored on another
