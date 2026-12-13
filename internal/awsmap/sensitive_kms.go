@@ -26,7 +26,7 @@ func init() {
 	// and other resources' KMS actions are left out.
 	guardedServices["kms"] = "aws_kms_"
 
-	register("aws_kms_key", mapper{
+	registerType("aws_kms_key", mapper{
 		delete: []string{"kms:ScheduleKeyDeletion"},
 		arns: func(c ctx) ([]string, error) {
 			if c.op != tfplan.OpDelete {
@@ -41,7 +41,7 @@ func init() {
 		extra: kmsKeyGrants,
 	})
 
-	register("aws_kms_alias", mapper{
+	registerType("aws_kms_alias", mapper{
 		arns: func(c ctx) ([]string, error) { return nil, nil },
 		extra: func(c ctx) ([]Grant, error) {
 			name, err := c.need("name")

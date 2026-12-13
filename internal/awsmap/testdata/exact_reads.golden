@@ -1,3 +1,4 @@
+aws_cloudtrail: cloudtrail:DescribeTrails cloudtrail:GetEventSelectors cloudtrail:GetTrailStatus cloudtrail:ListTags
 aws_cloudwatch_dashboard: cloudwatch:GetDashboard ec2:DescribeAccountAttributes
 aws_cloudwatch_event_archive: ec2:DescribeAccountAttributes events:DescribeArchive kms:DescribeKey
 aws_cloudwatch_event_bus: events:DescribeEventBus events:ListTagsForResource kms:DescribeKey
@@ -7,6 +8,9 @@ aws_cloudwatch_log_group: logs:DescribeLogGroups logs:ListTagsForResource logs:L
 aws_cloudwatch_log_metric_filter: logs:DescribeMetricFilters
 aws_cloudwatch_log_stream: ec2:DescribeAccountAttributes logs:DescribeLogStreams
 aws_cloudwatch_metric_alarm: cloudwatch:DescribeAlarms cloudwatch:ListTagsForResource
+aws_config_configuration_recorder: config:DescribeConfigurationRecorders ec2:DescribeAccountAttributes
+aws_config_configuration_recorder_status: config:DescribeConfigurationRecorderStatus
+aws_config_delivery_channel: config:DescribeDeliveryChannels
 aws_db_option_group: rds:DescribeOptionGroups rds:ListTagsForResource
 aws_db_parameter_group: rds:DescribeDBParameterGroups rds:DescribeDBParameters rds:ListTagsForResource
 aws_db_subnet_group: rds:DescribeDBSubnetGroups rds:ListTagsForResource
@@ -20,12 +24,24 @@ aws_ecs_cluster_capacity_providers: ecs:DescribeCapacityProviders ecs:ListTagsFo
 aws_ecs_service: ecs:DescribeServices ecs:ListTagsForResource
 aws_elasticache_parameter_group: elasticache:DescribeCacheParameterGroups elasticache:DescribeCacheParameters elasticache:ListTagsForResource
 aws_elasticache_subnet_group: elasticache:DescribeCacheSubnetGroups elasticache:ListTagsForResource
+aws_guardduty_detector: guardduty:GetDetector guardduty:ListDetectors iam:GetRole
+aws_iam_group: iam:GetGroup
+aws_iam_group_membership: iam:GetGroup
+aws_iam_group_policy: iam:GetGroupPolicy
+aws_iam_group_policy_attachment: iam:ListAttachedGroupPolicies
 aws_iam_instance_profile: iam:GetInstanceProfile iam:GetRole
+aws_iam_openid_connect_provider: ec2:DescribeAccountAttributes iam:GetOpenIDConnectProvider iam:ListOpenIDConnectProviderTags
 aws_iam_policy: iam:GetPolicy iam:GetPolicyVersion iam:ListPolicyVersions
 aws_iam_role: iam:GetRole iam:GetRolePolicy iam:ListAttachedRolePolicies iam:ListInstanceProfilesForRole iam:ListRolePolicies
 aws_iam_role_policy: iam:GetRolePolicy
 aws_iam_role_policy_attachment: iam:ListAttachedRolePolicies
+aws_iam_service_linked_role: iam:GetRole iam:GetServiceLinkedRoleDeletionStatus
+aws_iam_user: iam:GetUser iam:ListGroupsForUser
+aws_iam_user_group_membership: iam:ListGroupsForUser
+aws_iam_user_policy: iam:GetUserPolicy
+aws_iam_user_policy_attachment: iam:ListAttachedUserPolicies
 aws_key_pair: ec2:DescribeKeyPairs
+aws_kms_alias: kms:ListAliases
 aws_lambda_alias: lambda:GetAlias
 aws_lambda_function: ec2:DescribeAccountAttributes ec2:DescribeNetworkInterfaces ec2:DescribeSecurityGroups lambda:GetCodeSigningConfig lambda:ListVersionsByFunction
 aws_lambda_function_event_invoke_config: ec2:DescribeAccountAttributes

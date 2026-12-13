@@ -27,7 +27,7 @@ var (
 )
 
 func init() {
-	register("aws_cloudtrail", mapper{
+	registerType("aws_cloudtrail", mapper{
 		create: []string{"cloudtrail:CreateTrail", "cloudtrail:AddTags"},
 		delete: []string{"cloudtrail:DeleteTrail"},
 		arns: func(c ctx) ([]string, error) {
@@ -100,7 +100,7 @@ func init() {
 		},
 	})
 
-	register("aws_guardduty_detector", mapper{
+	registerType("aws_guardduty_detector", mapper{
 		delete: []string{"guardduty:DeleteDetector"},
 		arns: func(c ctx) ([]string, error) {
 			switch c.op {
@@ -168,7 +168,7 @@ func init() {
 		},
 	})
 
-	register("aws_config_configuration_recorder", mapper{
+	registerType("aws_config_configuration_recorder", mapper{
 		create: []string{"config:PutConfigurationRecorder"},
 		delete: []string{"config:DeleteConfigurationRecorder"},
 		arns: func(c ctx) ([]string, error) {
@@ -209,7 +209,7 @@ func init() {
 		},
 	})
 
-	register("aws_config_configuration_recorder_status", mapper{
+	registerType("aws_config_configuration_recorder_status", mapper{
 		arns: func(c ctx) ([]string, error) { return nil, nil },
 		extra: func(c ctx) ([]Grant, error) {
 			arns, err := c.recorderARNs("name")
@@ -236,7 +236,7 @@ func init() {
 	})
 
 	// The delivery channel has no ARN; there is one per account and Region.
-	register("aws_config_delivery_channel", mapper{
+	registerType("aws_config_delivery_channel", mapper{
 		create: []string{"config:PutDeliveryChannel"},
 		delete: []string{"config:DeleteDeliveryChannel"},
 		arns: func(c ctx) ([]string, error) {

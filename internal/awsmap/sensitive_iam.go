@@ -18,7 +18,7 @@ import (
 )
 
 func init() {
-	register("aws_iam_openid_connect_provider", mapper{
+	registerType("aws_iam_openid_connect_provider", mapper{
 		create: []string{"iam:CreateOpenIDConnectProvider"},
 		delete: []string{"iam:DeleteOpenIDConnectProvider"},
 		arns: func(c ctx) ([]string, error) {
@@ -67,7 +67,7 @@ func init() {
 
 	// A service-linked role's trust and permissions are fixed by AWS. Creating
 	// one is limited to the service the plan names.
-	register("aws_iam_service_linked_role", mapper{
+	registerType("aws_iam_service_linked_role", mapper{
 		update: []string{"iam:UpdateRole"},
 		delete: []string{"iam:DeleteServiceLinkedRole"},
 		arns: func(c ctx) ([]string, error) {
@@ -118,7 +118,7 @@ func init() {
 		},
 	})
 
-	register("aws_iam_user", mapper{
+	registerType("aws_iam_user", mapper{
 		create: []string{"iam:CreateUser"},
 		delete: []string{"iam:DeleteUser"},
 		arns: func(c ctx) ([]string, error) {
@@ -178,14 +178,14 @@ func init() {
 		},
 	})
 
-	register("aws_iam_group", mapper{
+	registerType("aws_iam_group", mapper{
 		create: []string{"iam:CreateGroup"},
 		update: []string{"iam:UpdateGroup"},
 		delete: []string{"iam:DeleteGroup"},
 		arns:   func(c ctx) ([]string, error) { return c.userOrGroupARNs("group") },
 	})
 
-	register("aws_iam_user_policy", mapper{
+	registerType("aws_iam_user_policy", mapper{
 		create: []string{"iam:PutUserPolicy"},
 		update: []string{"iam:PutUserPolicy"},
 		delete: []string{"iam:DeleteUserPolicy"},
@@ -200,7 +200,7 @@ func init() {
 			return arns, c.checkKnownDocument("aws_iam_user", user)
 		},
 	})
-	register("aws_iam_group_policy", mapper{
+	registerType("aws_iam_group_policy", mapper{
 		create: []string{"iam:PutGroupPolicy"},
 		update: []string{"iam:PutGroupPolicy"},
 		delete: []string{"iam:DeleteGroupPolicy"},
@@ -221,12 +221,12 @@ func init() {
 
 	// Attaching a policy is limited to the exact policy in the plan, so the
 	// provider can't attach AdministratorAccess instead.
-	register("aws_iam_user_policy_attachment", attachment("user", "iam:AttachUserPolicy", "iam:DetachUserPolicy"))
-	register("aws_iam_group_policy_attachment", attachment("group", "iam:AttachGroupPolicy", "iam:DetachGroupPolicy"))
+	registerType("aws_iam_user_policy_attachment", attachment("user", "iam:AttachUserPolicy", "iam:DetachUserPolicy"))
+	registerType("aws_iam_group_policy_attachment", attachment("group", "iam:AttachGroupPolicy", "iam:DetachGroupPolicy"))
 
 	// IAM can't limit which user is added to a group, only the group. The
 	// post-apply check compares group members with the plan.
-	register("aws_iam_user_group_membership", mapper{
+	registerType("aws_iam_user_group_membership", mapper{
 		arns: func(c ctx) ([]string, error) { return nil, nil },
 		extra: func(c ctx) ([]Grant, error) {
 			user, err := c.need("user")
@@ -270,7 +270,7 @@ func init() {
 	})
 	// The users are added or removed one by one; only the action for the
 	// planned direction is granted.
-	register("aws_iam_group_membership", mapper{
+	registerType("aws_iam_group_membership", mapper{
 		arns: func(c ctx) ([]string, error) { return nil, nil },
 		extra: func(c ctx) ([]Grant, error) {
 			_, arns, err := c.iamEntityARNs("group", "group")

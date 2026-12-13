@@ -10,8 +10,8 @@ import (
 	"github.com/geek0ps/asplanned/internal/tfplan"
 )
 
-// rc is one resource change for a test plan.
-type rc struct {
+// planRC is one resource change for a test plan.
+type planRC struct {
 	addr, actions string // actions: "create", "update", "delete", "delete,create"
 	before, after map[string]any
 	unknown       map[string]any
@@ -19,12 +19,12 @@ type rc struct {
 
 // planOf builds plan JSON; refs maps "address.attribute" to references in the
 // configuration.
-func planOf(t *testing.T, refs map[string][]string, changes ...rc) Result {
+func planOf(t *testing.T, refs map[string][]string, changes ...planRC) Result {
 	t.Helper()
 	return Map(rawPlan(t, refs, changes...), target)
 }
 
-func rawPlan(t *testing.T, refs map[string][]string, changes ...rc) *tfplan.Plan {
+func rawPlan(t *testing.T, refs map[string][]string, changes ...planRC) *tfplan.Plan {
 	t.Helper()
 	var rcs []map[string]any
 	cfg := map[string]map[string]any{}
@@ -78,7 +78,7 @@ func oneProblem(t *testing.T, r Result, contains string) {
 }
 
 func TestOIDCProviderExact(t *testing.T) {
-	r := planOf(t, nil, rc{addr: "aws_iam_openid_connect_provider.gh", actions: "create",
+	r := planOf(t, nil, planRC{addr: "aws_iam_openid_connect_provider.gh", actions: "create",
 		after: map[string]any{"url": "https://token.actions.githubusercontent.com", "client_id_list": []any{"sts.amazonaws.com"}}})
 	noProblems(t, r)
 	g := grantsWith(r, "iam:CreateOpenIDConnectProvider")
@@ -86,14 +86,14 @@ func TestOIDCProviderExact(t *testing.T) {
 		t.Errorf("got %v", g)
 	}
 	// Unknown URL without an EKS cluster: refused.
-	r = planOf(t, nil, rc{addr: "aws_iam_openid_connect_provider.x", actions: "create", after: map[string]any{}, unknown: map[string]any{"url": true}})
+	r = planOf(t, nil, planRC{addr: "aws_iam_openid_connect_provider.x", actions: "create", after: map[string]any{}, unknown: map[string]any{"url": true}})
 	oneProblem(t, r, "not known until apply")
 }
 
 func TestOIDCProviderForEKSClusterInPlan(t *testing.T) {
 	r := planOf(t, map[string][]string{"aws_iam_openid_connect_provider.eks.url": {"aws_eks_cluster.c.identity[0].oidc[0].issuer", "aws_eks_cluster.c.identity[0].oidc[0]", "aws_eks_cluster.c"}},
-		rc{addr: "aws_eks_cluster.c", actions: "create", after: map[string]any{"name": "demo"}},
-		rc{addr: "aws_iam_openid_connect_provider.eks", actions: "create", after: map[string]any{"client_id_list": []any{"sts.amazonaws.com"}}, unknown: map[string]any{"url": true}})
+		planRC{addr: "aws_eks_cluster.c", actions: "create", after: map[string]any{"name": "demo"}},
+		planRC{addr: "aws_iam_openid_connect_provider.eks", actions: "create", after: map[string]any{"client_id_list": []any{"sts.amazonaws.com"}}, unknown: map[string]any{"url": true}})
 	if p := problemsFor(r, "aws_iam_openid_connect_provider.eks"); len(p) > 0 {
 		t.Fatal(p)
 	}
@@ -102,8 +102,8 @@ func TestOIDCProviderForEKSClusterInPlan(t *testing.T) {
 		t.Errorf("got %v", g)
 	}
 	e := ExpectSensitive(rawPlan(t, map[string][]string{"aws_iam_openid_connect_provider.eks.url": {"aws_eks_cluster.c"}},
-		rc{addr: "aws_eks_cluster.c", actions: "create", after: map[string]any{"name": "demo"}},
-		rc{addr: "aws_iam_openid_connect_provider.eks", actions: "create", after: map[string]any{}, unknown: map[string]any{"url": true}}), target)
+		planRC{addr: "aws_eks_cluster.c", actions: "create", after: map[string]any{"name": "demo"}},
+		planRC{addr: "aws_iam_openid_connect_provider.eks", actions: "create", after: map[string]any{}, unknown: map[string]any{"url": true}}), target)
 	if len(e.OIDC) != 1 || e.OIDC[0].EKSCluster != "demo" || e.OIDC[0].ARN != "" {
 		t.Errorf("expect: %+v", e.OIDC)
 	}
@@ -120,21 +120,21 @@ func problemsFor(r Result, addr string) []Problem {
 }
 
 func TestServiceLinkedRole(t *testing.T) {
-	r := planOf(t, nil, rc{addr: "aws_iam_service_linked_role.es", actions: "create", after: map[string]any{"aws_service_name": "opensearchservice.amazonaws.com"}})
+	r := planOf(t, nil, planRC{addr: "aws_iam_service_linked_role.es", actions: "create", after: map[string]any{"aws_service_name": "opensearchservice.amazonaws.com"}})
 	noProblems(t, r)
 	g := grantsWith(r, "iam:CreateServiceLinkedRole")
 	if len(g) != 1 || g[0].Resources[0] != "arn:aws:iam::111122223333:role/aws-service-role/opensearchservice.amazonaws.com/*" ||
 		!slices.Equal(g[0].Condition["StringEquals"]["iam:AWSServiceName"], []string{"opensearchservice.amazonaws.com"}) {
 		t.Errorf("got %+v", g)
 	}
-	r = planOf(t, nil, rc{addr: "aws_iam_service_linked_role.x", actions: "create", after: map[string]any{"aws_service_name": "evil.example.com"}})
+	r = planOf(t, nil, planRC{addr: "aws_iam_service_linked_role.x", actions: "create", after: map[string]any{"aws_service_name": "evil.example.com"}})
 	oneProblem(t, r, "not an AWS service principal")
-	r = planOf(t, nil, rc{addr: "aws_iam_service_linked_role.x", actions: "create", after: map[string]any{"aws_service_name": "*"}})
+	r = planOf(t, nil, planRC{addr: "aws_iam_service_linked_role.x", actions: "create", after: map[string]any{"aws_service_name": "*"}})
 	oneProblem(t, r, "wildcard")
 }
 
 func TestUserExactAndBoundary(t *testing.T) {
-	user := rc{addr: "aws_iam_user.u", actions: "create", after: map[string]any{"name": "ci", "path": "/bots/"}}
+	user := planRC{addr: "aws_iam_user.u", actions: "create", after: map[string]any{"name": "ci", "path": "/bots/"}}
 	r := planOf(t, nil, user)
 	noProblems(t, r)
 	if g := grantsWith(r, "iam:CreateUser"); len(g) != 1 || !slices.Equal(g[0].Resources, []string{"arn:aws:iam::111122223333:user/bots/ci"}) {
@@ -154,26 +154,26 @@ func TestUserExactAndBoundary(t *testing.T) {
 }
 
 func TestUserUpdateAndDelete(t *testing.T) {
-	r := planOf(t, nil, rc{addr: "aws_iam_user.u", actions: "update",
+	r := planOf(t, nil, planRC{addr: "aws_iam_user.u", actions: "update",
 		before: map[string]any{"name": "ci", "path": "/", "permissions_boundary": "arn:aws:iam::111122223333:policy/b"},
 		after:  map[string]any{"name": "ci", "path": "/"}})
 	noProblems(t, r)
 	if len(grantsWith(r, "iam:DeleteUserPermissionsBoundary")) != 1 || len(grantsWith(r, "iam:UpdateUser")) != 0 {
 		t.Errorf("got %v", r.Grants)
 	}
-	r = planOf(t, nil, rc{addr: "aws_iam_user.u", actions: "delete", before: map[string]any{"name": "ci", "path": "/", "force_destroy": false}})
+	r = planOf(t, nil, planRC{addr: "aws_iam_user.u", actions: "delete", before: map[string]any{"name": "ci", "path": "/", "force_destroy": false}})
 	noProblems(t, r)
 	if len(grantsWith(r, "iam:DeleteAccessKey")) != 0 || len(grantsWith(r, "iam:DeleteUser")) != 1 {
 		t.Errorf("got %v", r.Grants)
 	}
-	r = planOf(t, nil, rc{addr: "aws_iam_user.u", actions: "delete", before: map[string]any{"name": "ci", "path": "/", "force_destroy": true}})
+	r = planOf(t, nil, planRC{addr: "aws_iam_user.u", actions: "delete", before: map[string]any{"name": "ci", "path": "/", "force_destroy": true}})
 	if g := grantsWith(r, "iam:DeleteAccessKey"); len(g) != 1 || g[0].Resources[0] != "arn:aws:iam::111122223333:user/ci" {
 		t.Errorf("got %v", r.Grants)
 	}
 }
 
 func TestUserPolicyAttachmentAnyPath(t *testing.T) {
-	r := planOf(t, nil, rc{addr: "aws_iam_user_policy_attachment.a", actions: "create", after: map[string]any{"user": "existing", "policy_arn": "arn:aws:iam::aws:policy/ReadOnlyAccess"}})
+	r := planOf(t, nil, planRC{addr: "aws_iam_user_policy_attachment.a", actions: "create", after: map[string]any{"user": "existing", "policy_arn": "arn:aws:iam::aws:policy/ReadOnlyAccess"}})
 	noProblems(t, r)
 	g := grantsWith(r, "iam:AttachUserPolicy")
 	want := []string{"arn:aws:iam::111122223333:user/existing", "arn:aws:iam::111122223333:user/*/existing"}
@@ -182,17 +182,17 @@ func TestUserPolicyAttachmentAnyPath(t *testing.T) {
 	}
 	// A user created in the plan with a path: the exact ARN.
 	r = planOf(t, nil,
-		rc{addr: "aws_iam_user.u", actions: "create", after: map[string]any{"name": "ci", "path": "/bots/"}},
-		rc{addr: "aws_iam_user_policy_attachment.a", actions: "create", after: map[string]any{"user": "ci", "policy_arn": "arn:aws:iam::aws:policy/ReadOnlyAccess"}})
+		planRC{addr: "aws_iam_user.u", actions: "create", after: map[string]any{"name": "ci", "path": "/bots/"}},
+		planRC{addr: "aws_iam_user_policy_attachment.a", actions: "create", after: map[string]any{"user": "ci", "policy_arn": "arn:aws:iam::aws:policy/ReadOnlyAccess"}})
 	if g := grantsWith(r, "iam:AttachUserPolicy"); len(g) != 1 || !slices.Equal(g[0].Resources, []string{"arn:aws:iam::111122223333:user/bots/ci"}) {
 		t.Errorf("got %+v", g)
 	}
-	r = planOf(t, nil, rc{addr: "aws_iam_group_policy_attachment.a", actions: "create", after: map[string]any{"group": "g", "policy_arn": "arn:aws:iam::aws:policy/*"}})
+	r = planOf(t, nil, planRC{addr: "aws_iam_group_policy_attachment.a", actions: "create", after: map[string]any{"group": "g", "policy_arn": "arn:aws:iam::aws:policy/*"}})
 	oneProblem(t, r, "wildcard")
 }
 
 func TestMemberships(t *testing.T) {
-	r := planOf(t, nil, rc{addr: "aws_iam_user_group_membership.m", actions: "update",
+	r := planOf(t, nil, planRC{addr: "aws_iam_user_group_membership.m", actions: "update",
 		before: map[string]any{"user": "ci", "groups": []any{"a", "b"}},
 		after:  map[string]any{"user": "ci", "groups": []any{"b", "c"}}})
 	noProblems(t, r)
@@ -205,15 +205,15 @@ func TestMemberships(t *testing.T) {
 	}
 	bt := target
 	bt.Boundary = "arn:aws:iam::111122223333:policy/b"
-	r = Map(rawPlan(t, nil, rc{addr: "aws_iam_group_membership.m", actions: "create", after: map[string]any{"name": "m", "group": "g", "users": []any{"existing"}}}), bt)
+	r = Map(rawPlan(t, nil, planRC{addr: "aws_iam_group_membership.m", actions: "create", after: map[string]any{"name": "m", "group": "g", "users": []any{"existing"}}}), bt)
 	oneProblem(t, r, "isn't created by this plan")
-	r = Map(rawPlan(t, nil, rc{addr: "aws_iam_group_policy.p", actions: "create", after: map[string]any{"name": "p", "group": "existing", "policy": "{}"}}), bt)
+	r = Map(rawPlan(t, nil, planRC{addr: "aws_iam_group_policy.p", actions: "create", after: map[string]any{"name": "p", "group": "existing", "policy": "{}"}}), bt)
 	oneProblem(t, r, "isn't created by this plan")
 }
 
 func TestNeverGrantsCredentials(t *testing.T) {
 	// Every IAM type this file maps, with every operation.
-	var changes []rc
+	var changes []planRC
 	for typ, after := range map[string]map[string]any{
 		"aws_iam_user":                   {"name": "u", "path": "/", "force_destroy": true},
 		"aws_iam_group":                  {"name": "g", "path": "/"},
@@ -224,7 +224,7 @@ func TestNeverGrantsCredentials(t *testing.T) {
 		"aws_iam_user_policy_attachment": {"user": "u", "policy_arn": "arn:aws:iam::aws:policy/ReadOnlyAccess"},
 	} {
 		for i, a := range []string{"create", "update", "delete"} {
-			changes = append(changes, rc{addr: fmt.Sprintf("%s.x%d", typ, i), actions: a, before: after, after: after})
+			changes = append(changes, planRC{addr: fmt.Sprintf("%s.x%d", typ, i), actions: a, before: after, after: after})
 		}
 	}
 	r := planOf(t, nil, changes...)
@@ -244,7 +244,7 @@ func TestNeverGrantsCredentials(t *testing.T) {
 }
 
 func TestKMSKeyCreateFailsClosed(t *testing.T) {
-	key := rc{addr: "aws_kms_key.k", actions: "create", after: map[string]any{
+	key := planRC{addr: "aws_kms_key.k", actions: "create", after: map[string]any{
 		"customer_master_key_spec": "SYMMETRIC_DEFAULT", "key_usage": "ENCRYPT_DECRYPT", "is_enabled": true,
 		"enable_key_rotation": true, "multi_region": false, "bypass_policy_lockout_safety_check": false,
 		"tags_all": map[string]any{"app": "demo"},
@@ -262,7 +262,7 @@ func TestKMSKeyUpdatePolicyKeepsLockoutCheck(t *testing.T) {
 	arn := "arn:aws:kms:eu-west-1:111122223333:key/1234"
 	before := map[string]any{"arn": arn, "policy": "{}", "is_enabled": true}
 	after := map[string]any{"arn": arn, "policy": `{"Version":"2012-10-17"}`, "is_enabled": true}
-	r := planOf(t, nil, rc{addr: "aws_kms_key.k", actions: "update", before: before, after: after})
+	r := planOf(t, nil, planRC{addr: "aws_kms_key.k", actions: "update", before: before, after: after})
 	noProblems(t, r)
 	g := grantsWith(r, "kms:PutKeyPolicy")
 	if len(g) != 1 || g[0].Resources[0] != arn || g[0].Condition["BoolIfExists"]["kms:BypassPolicyLockoutSafetyCheck"][0] != "false" {
@@ -274,7 +274,7 @@ func TestKMSKeyUpdateGrantsOnlyChanges(t *testing.T) {
 	arn := "arn:aws:kms:eu-west-1:111122223333:key/1234"
 	before := map[string]any{"arn": arn, "description": "a", "policy": "{}", "is_enabled": true, "enable_key_rotation": true}
 	after := map[string]any{"arn": arn, "description": "b", "policy": "{}", "is_enabled": true, "enable_key_rotation": true}
-	r := planOf(t, nil, rc{addr: "aws_kms_key.k", actions: "update", before: before, after: after})
+	r := planOf(t, nil, planRC{addr: "aws_kms_key.k", actions: "update", before: before, after: after})
 	noProblems(t, r)
 	if len(grantsWith(r, "kms:UpdateKeyDescription")) != 1 || len(grantsWith(r, "kms:PutKeyPolicy")) != 0 || len(grantsWith(r, "kms:DisableKey")) != 0 {
 		t.Errorf("got %v", r.Grants)
@@ -282,7 +282,7 @@ func TestKMSKeyUpdateGrantsOnlyChanges(t *testing.T) {
 }
 
 func TestKMSAlias(t *testing.T) {
-	alias := rc{addr: "aws_kms_alias.a", actions: "create", after: map[string]any{"name": "alias/demo", "target_key_id": "1234"}}
+	alias := planRC{addr: "aws_kms_alias.a", actions: "create", after: map[string]any{"name": "alias/demo", "target_key_id": "1234"}}
 	r := planOf(t, nil, alias)
 	noProblems(t, r)
 	res := allResources(grantsWith(r, "kms:CreateAlias"))
@@ -296,7 +296,7 @@ func TestKMSAlias(t *testing.T) {
 	alias.after = map[string]any{"name": "alias/demo", "target_key_id": "arn:aws:kms:eu-west-1:444455556666:key/1234"}
 	alias.unknown = nil
 	oneProblem(t, planOf(t, nil, alias), "not a key in this account")
-	oneProblem(t, planOf(t, nil, rc{addr: "aws_kms_alias.a", actions: "create", after: map[string]any{"name": "alias/aws/s3", "target_key_id": "x"}}), "alias/aws/")
+	oneProblem(t, planOf(t, nil, planRC{addr: "aws_kms_alias.a", actions: "create", after: map[string]any{"name": "alias/aws/s3", "target_key_id": "x"}}), "alias/aws/")
 }
 
 func TestUpdatesGrantOnlyWhatChanges(t *testing.T) {
@@ -305,26 +305,26 @@ func TestUpdatesGrantOnlyWhatChanges(t *testing.T) {
 	retagged := map[string]any{"name": "main", "s3_bucket_name": "logs", "enable_logging": true, "is_multi_region_trail": true, "include_global_service_events": true, "tags_all": map[string]any{"team": "sec"}}
 	det := "arn:aws:guardduty:eu-west-1:111122223333:detector/abc"
 	for _, tc := range []struct {
-		change      rc
+		change      planRC
 		want, never []string
 	}{
-		{rc{addr: "aws_iam_openid_connect_provider.p", actions: "update",
+		{planRC{addr: "aws_iam_openid_connect_provider.p", actions: "update",
 			before: map[string]any{"arn": oidc, "client_id_list": []any{"a"}, "thumbprint_list": []any{"x"}},
 			after:  map[string]any{"arn": oidc, "client_id_list": []any{"a", "b"}, "thumbprint_list": []any{"x"}}},
 			[]string{"iam:AddClientIDToOpenIDConnectProvider"},
 			[]string{"iam:RemoveClientIDFromOpenIDConnectProvider", "iam:UpdateOpenIDConnectProviderThumbprint"}},
-		{rc{addr: "aws_cloudtrail.t", actions: "update", before: trail, after: retagged},
+		{planRC{addr: "aws_cloudtrail.t", actions: "update", before: trail, after: retagged},
 			[]string{"cloudtrail:AddTags"},
 			[]string{"cloudtrail:UpdateTrail", "cloudtrail:StartLogging", "cloudtrail:StopLogging", "cloudtrail:PutEventSelectors"}},
-		{rc{addr: "aws_guardduty_detector.d", actions: "update",
+		{planRC{addr: "aws_guardduty_detector.d", actions: "update",
 			before: map[string]any{"arn": det, "enable": true, "tags_all": map[string]any{}},
 			after:  map[string]any{"arn": det, "enable": true, "tags_all": map[string]any{"team": "sec"}}},
 			[]string{"guardduty:TagResource"}, []string{"guardduty:UpdateDetector"}},
-		{rc{addr: "aws_iam_group_membership.m", actions: "update",
+		{planRC{addr: "aws_iam_group_membership.m", actions: "update",
 			before: map[string]any{"group": "ops", "users": []any{"a"}},
 			after:  map[string]any{"group": "ops", "users": []any{"a", "b"}}},
 			[]string{"iam:AddUserToGroup"}, []string{"iam:RemoveUserFromGroup"}},
-		{rc{addr: "aws_config_delivery_channel.c", actions: "update",
+		{planRC{addr: "aws_config_delivery_channel.c", actions: "update",
 			before: map[string]any{"name": "default", "s3_bucket_name": "logs"},
 			after:  map[string]any{"name": "default", "s3_bucket_name": "logs"}},
 			nil, []string{"config:PutDeliveryChannel"}},
@@ -351,7 +351,7 @@ func TestNarrowingMonitoringNeedsFlag(t *testing.T) {
 		return []any{map[string]any{"s3_logs": []any{map[string]any{"enable": on}}}}
 	}
 	group := func(all bool) []any { return []any{map[string]any{"all_supported": all}} }
-	cases := []rc{
+	cases := []planRC{
 		{addr: "aws_guardduty_detector.d", actions: "update",
 			before: map[string]any{"arn": det, "enable": true, "datasources": ds(true)},
 			after:  map[string]any{"arn": det, "enable": true, "datasources": ds(false)}},
@@ -365,7 +365,7 @@ func TestNarrowingMonitoringNeedsFlag(t *testing.T) {
 		noProblems(t, planOf(t, nil, c))
 	}
 	// Turning a protection on needs no flag; an unknown setting is refused.
-	on := rc{addr: "aws_guardduty_detector.e", actions: "update",
+	on := planRC{addr: "aws_guardduty_detector.e", actions: "update",
 		before: map[string]any{"arn": det, "enable": true, "datasources": ds(false)},
 		after:  map[string]any{"arn": det, "enable": true, "datasources": ds(true)}}
 	r := planOf(t, nil, on)
@@ -378,7 +378,7 @@ func TestNarrowingMonitoringNeedsFlag(t *testing.T) {
 }
 
 func TestCreateTagsAreExact(t *testing.T) {
-	r := planOf(t, nil, rc{addr: "aws_iam_user.u", actions: "create", after: map[string]any{"name": "ci", "tags_all": map[string]any{"team": "w3"}}})
+	r := planOf(t, nil, planRC{addr: "aws_iam_user.u", actions: "create", after: map[string]any{"name": "ci", "tags_all": map[string]any{"team": "w3"}}})
 	noProblems(t, r)
 	g := grantsWith(r, "iam:TagUser")
 	if len(g) != 1 || g[0].Condition["StringEquals"]["aws:RequestTag/team"][0] != "w3" ||
@@ -386,7 +386,7 @@ func TestCreateTagsAreExact(t *testing.T) {
 		t.Errorf("got %+v", g)
 	}
 	// A tag that IAM would read as a policy variable is refused.
-	r = planOf(t, nil, rc{addr: "aws_iam_user.u", actions: "create", after: map[string]any{"name": "ci", "tags_all": map[string]any{"team": "${aws:username}"}}})
+	r = planOf(t, nil, planRC{addr: "aws_iam_user.u", actions: "create", after: map[string]any{"name": "ci", "tags_all": map[string]any{"team": "${aws:username}"}}})
 	oneProblem(t, r, "policy variable")
 }
 
@@ -394,7 +394,7 @@ func TestAuditOffNeedsFlag(t *testing.T) {
 	t.Cleanup(func() { auditOff = map[string]bool{} })
 	trail := map[string]any{"name": "main", "s3_bucket_name": "logs", "enable_logging": true, "is_multi_region_trail": true, "include_global_service_events": true}
 	stopped := map[string]any{"name": "main", "s3_bucket_name": "logs", "enable_logging": false, "is_multi_region_trail": true, "include_global_service_events": true}
-	cases := []rc{
+	cases := []planRC{
 		{addr: "aws_cloudtrail.t", actions: "delete", before: trail},
 		{addr: "aws_cloudtrail.t", actions: "update", before: trail, after: stopped},
 		{addr: "aws_cloudtrail.t", actions: "update", before: trail, after: map[string]any{"name": "main", "s3_bucket_name": "logs", "is_multi_region_trail": false}},
@@ -415,18 +415,18 @@ func TestAuditOffNeedsFlag(t *testing.T) {
 		}
 	}
 	AllowAuditOff("aws_cloudtrail.t")
-	r := planOf(t, nil, rc{addr: "aws_cloudtrail.t", actions: "update", before: trail, after: stopped})
+	r := planOf(t, nil, planRC{addr: "aws_cloudtrail.t", actions: "update", before: trail, after: stopped})
 	noProblems(t, r)
 	if g := grantsWith(r, "cloudtrail:StopLogging"); len(g) != 1 || g[0].Resources[0] != "arn:aws:cloudtrail:eu-west-1:111122223333:trail/main" {
 		t.Errorf("got %v", g)
 	}
 	// Allowing one resource doesn't allow another.
-	r = planOf(t, nil, rc{addr: "aws_cloudtrail.other", actions: "delete", before: trail})
+	r = planOf(t, nil, planRC{addr: "aws_cloudtrail.other", actions: "delete", before: trail})
 	oneProblem(t, r, "--allow-audit-off")
 }
 
 func TestCloudTrailCreate(t *testing.T) {
-	r := planOf(t, nil, rc{addr: "aws_cloudtrail.t", actions: "create", after: map[string]any{"name": "main", "s3_bucket_name": "logs", "cloud_watch_logs_role_arn": "arn:aws:iam::111122223333:role/ct"}})
+	r := planOf(t, nil, planRC{addr: "aws_cloudtrail.t", actions: "create", after: map[string]any{"name": "main", "s3_bucket_name": "logs", "cloud_watch_logs_role_arn": "arn:aws:iam::111122223333:role/ct"}})
 	noProblems(t, r)
 	if len(grantsWith(r, "cloudtrail:StopLogging")) != 0 {
 		t.Error("StopLogging on create")
@@ -434,16 +434,16 @@ func TestCloudTrailCreate(t *testing.T) {
 	if g := grantsWith(r, "iam:PassRole"); len(g) != 1 || g[0].Condition["StringEquals"]["iam:PassedToService"][0] != "cloudtrail.amazonaws.com" {
 		t.Errorf("PassRole: %v", g)
 	}
-	oneProblem(t, planOf(t, nil, rc{addr: "aws_cloudtrail.t", actions: "create", after: map[string]any{"name": "org", "s3_bucket_name": "logs", "is_organization_trail": true}}), "organization trails")
+	oneProblem(t, planOf(t, nil, planRC{addr: "aws_cloudtrail.t", actions: "create", after: map[string]any{"name": "org", "s3_bucket_name": "logs", "is_organization_trail": true}}), "organization trails")
 }
 
 func TestExpectSensitive(t *testing.T) {
 	p := rawPlan(t, nil,
-		rc{addr: "aws_iam_user.u", actions: "create", after: map[string]any{"name": "ci"}},
-		rc{addr: "aws_iam_user_policy.p", actions: "create", after: map[string]any{"name": "inline", "user": "ci", "policy": `{"Version":"2012-10-17","Statement":[]}`}},
-		rc{addr: "aws_iam_user_group_membership.m", actions: "create", after: map[string]any{"user": "ci", "groups": []any{"devs"}}},
-		rc{addr: "aws_kms_key.k", actions: "create", after: map[string]any{"tags_all": map[string]any{"app": "demo"}}},
-		rc{addr: "aws_cloudtrail.t", actions: "create", after: map[string]any{"name": "main", "s3_bucket_name": "logs"}},
+		planRC{addr: "aws_iam_user.u", actions: "create", after: map[string]any{"name": "ci"}},
+		planRC{addr: "aws_iam_user_policy.p", actions: "create", after: map[string]any{"name": "inline", "user": "ci", "policy": `{"Version":"2012-10-17","Statement":[]}`}},
+		planRC{addr: "aws_iam_user_group_membership.m", actions: "create", after: map[string]any{"user": "ci", "groups": []any{"devs"}}},
+		planRC{addr: "aws_kms_key.k", actions: "create", after: map[string]any{"tags_all": map[string]any{"app": "demo"}}},
+		planRC{addr: "aws_cloudtrail.t", actions: "create", after: map[string]any{"name": "main", "s3_bucket_name": "logs"}},
 	)
 	e := ExpectSensitive(p, target)
 	u := e.Users["ci"]
@@ -463,7 +463,7 @@ func TestExpectSensitive(t *testing.T) {
 
 func TestTagChangesAreExact(t *testing.T) {
 	arn := "arn:aws:kms:eu-west-1:111122223333:key/1234"
-	r := planOf(t, nil, rc{addr: "aws_kms_key.k", actions: "update",
+	r := planOf(t, nil, planRC{addr: "aws_kms_key.k", actions: "update",
 		before: map[string]any{"arn": arn, "tags_all": map[string]any{"a": "1", "b": "2"}},
 		after:  map[string]any{"arn": arn, "tags_all": map[string]any{"a": "9", "c": "3"}}})
 	noProblems(t, r)
@@ -475,26 +475,26 @@ func TestTagChangesAreExact(t *testing.T) {
 		t.Errorf("untag: %+v", untag)
 	}
 	// No tag change: no tag grants.
-	r = planOf(t, nil, rc{addr: "aws_iam_user.u", actions: "update", before: map[string]any{"name": "u", "path": "/"}, after: map[string]any{"name": "u", "path": "/"}})
+	r = planOf(t, nil, planRC{addr: "aws_iam_user.u", actions: "update", before: map[string]any{"name": "u", "path": "/"}, after: map[string]any{"name": "u", "path": "/"}})
 	if len(grantsWith(r, "iam:TagUser"))+len(grantsWith(r, "iam:UntagUser")) > 0 {
 		t.Errorf("got %v", r.Grants)
 	}
 }
 
 func TestUnknownDocumentsOnExistingEntitiesRefused(t *testing.T) {
-	r := planOf(t, nil, rc{addr: "aws_iam_user_policy.p", actions: "create", after: map[string]any{"name": "p", "user": "existing"}, unknown: map[string]any{"policy": true}})
+	r := planOf(t, nil, planRC{addr: "aws_iam_user_policy.p", actions: "create", after: map[string]any{"name": "p", "user": "existing"}, unknown: map[string]any{"policy": true}})
 	oneProblem(t, r, "not known until apply")
 	r = planOf(t, nil,
-		rc{addr: "aws_iam_user.u", actions: "create", after: map[string]any{"name": "new"}},
-		rc{addr: "aws_iam_user_policy.p", actions: "create", after: map[string]any{"name": "p", "user": "new"}, unknown: map[string]any{"policy": true}})
+		planRC{addr: "aws_iam_user.u", actions: "create", after: map[string]any{"name": "new"}},
+		planRC{addr: "aws_iam_user_policy.p", actions: "create", after: map[string]any{"name": "p", "user": "new"}, unknown: map[string]any{"policy": true}})
 	noProblems(t, r)
 	arn := "arn:aws:kms:eu-west-1:111122223333:key/1234"
-	r = planOf(t, nil, rc{addr: "aws_kms_key.k", actions: "update", before: map[string]any{"arn": arn, "policy": "{}"}, after: map[string]any{"arn": arn}, unknown: map[string]any{"policy": true}})
+	r = planOf(t, nil, planRC{addr: "aws_kms_key.k", actions: "update", before: map[string]any{"arn": arn, "policy": "{}"}, after: map[string]any{"arn": arn}, unknown: map[string]any{"policy": true}})
 	oneProblem(t, r, "not known until apply")
 }
 
 func TestKMSGuardedForOtherTypes(t *testing.T) {
-	r := planOf(t, nil, rc{addr: "aws_kms_grant.g", actions: "create", after: map[string]any{"key_id": "x"}})
+	r := planOf(t, nil, planRC{addr: "aws_kms_grant.g", actions: "create", after: map[string]any{"key_id": "x"}})
 	oneProblem(t, r, "must be mapped to exact ARNs")
 }
 
@@ -508,7 +508,7 @@ func TestNoEmptyGrants(t *testing.T) {
 			if typ == "aws_kms_alias" {
 				v["name"] = "alias/n"
 			}
-			r := planOf(t, nil, rc{addr: typ + ".x", actions: a, before: v, after: v})
+			r := planOf(t, nil, planRC{addr: typ + ".x", actions: a, before: v, after: v})
 			for _, g := range r.Grants {
 				if len(g.Actions) == 0 || len(g.Resources) == 0 {
 					t.Errorf("%s %s: empty grant %+v", typ, a, g)
@@ -520,8 +520,8 @@ func TestNoEmptyGrants(t *testing.T) {
 
 func TestExpectRenamesAndUnknownSettings(t *testing.T) {
 	p := rawPlan(t, nil,
-		rc{addr: "aws_iam_user.u", actions: "update", before: map[string]any{"name": "bob", "path": "/"}, after: map[string]any{"name": "robert", "path": "/", "tags_all": map[string]any{"team": "w3"}}},
-		rc{addr: "aws_cloudtrail.t", actions: "create", after: map[string]any{"name": "main", "s3_bucket_name": "logs"}, unknown: map[string]any{"kms_key_id": true}},
+		planRC{addr: "aws_iam_user.u", actions: "update", before: map[string]any{"name": "bob", "path": "/"}, after: map[string]any{"name": "robert", "path": "/", "tags_all": map[string]any{"team": "w3"}}},
+		planRC{addr: "aws_cloudtrail.t", actions: "create", after: map[string]any{"name": "main", "s3_bucket_name": "logs"}, unknown: map[string]any{"kms_key_id": true}},
 	)
 	s := ExpectSensitive(p, target)
 	if u := s.Users["robert"]; u == nil || u.OldName != "bob" || u.Created || !u.TagsKnown || u.Tags["team"] != "w3" {

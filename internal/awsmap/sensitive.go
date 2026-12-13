@@ -16,7 +16,7 @@ import (
 )
 
 // register adds a mapper. Two files mapping the same type is a bug.
-func register(typ string, m mapper) {
+func registerType(typ string, m mapper) {
 	if _, dup := mappers[typ]; dup {
 		panic("asplanned: resource type mapped twice: " + typ)
 	}
@@ -182,10 +182,6 @@ func configRefs(p *tfplan.Plan, rc tfplan.ResourceChange, key string) []string {
 	}
 	walk(p.Configuration.RootModule, "")
 	return refs
-}
-
-func configKeyOf(rc tfplan.ResourceChange) string {
-	return modulePrefixOf(rc) + rc.Type + "." + rc.Name
 }
 
 func modulePrefixOf(rc tfplan.ResourceChange) string {
