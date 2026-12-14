@@ -27,7 +27,7 @@ gh attestation verify asplanned_*_linux_amd64.tar.gz --repo geek0ps/asplanned
 In GitHub Actions, use the action. It downloads the release for the runner and checks the signature and checksum:
 
 ```yaml
-- uses: geek0ps/asplanned@v0.1.0-alpha.4
+- uses: geek0ps/asplanned@v0.1.0-alpha.5
 ```
 
 ## Try it
@@ -57,7 +57,7 @@ permissions:
   id-token: write
   contents: read
 steps:
-  - uses: geek0ps/asplanned@v0.1.0-alpha.4
+  - uses: geek0ps/asplanned@v0.1.0-alpha.5
   # terraform plan needs its own read-only credentials, for example from
   # aws-actions/configure-aws-credentials with a read-only role.
   - run: |
