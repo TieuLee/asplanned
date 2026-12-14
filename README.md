@@ -147,11 +147,13 @@ Azure has no equivalent of AWS session policies: a token carries all of its iden
 How tightly each change is limited:
 
 - **Changes and deletes:** on the exact resource ID from the plan.
-- **Creates:** on the resource group, only for that resource type (a role can't be assigned on something that doesn't exist yet). Create resource groups in their own apply first; asplanned refuses a plan that creates a group and resources in it.
-- **Links** (a network security group or route table on a subnet): `join/action` only on the linked resources in the plan.
-- `Microsoft.Authorization` actions (role assignments and definitions) are never granted.
+- **Creates:** on the resource group (or an existing parent resource), only for that resource type. Types that run code or hold security settings are only created at group level after asplanned checks the group has none it could overwrite. Create resource groups in their own apply first.
+- **Links and references** to other resources: `join/action` only on exactly the referenced resource.
+- **Role assignments:** only the planned role and principal, enforced by an Azure attribute condition on the assignment write. Owner, User Access Administrator, Contributor and other roles that can grant access, use identities or read keys are refused.
+- **Managed identities:** `assign/action` only on the identities the plan uses, and never for resources that run code.
+- **Never granted:** other `Microsoft.Authorization` actions, wildcards, and anything outside the target subscription. Key Vault types stop the run for now.
 
-Supported so far (tested with real applies, updates and destroys): resource groups, virtual networks, subnets, network security groups and rules, route tables and routes, their subnet associations, application security groups and user-assigned identities. Other types stop the run.
+669 of the 1,141 `azurerm` resource types are supported; the rest stop the run with a reason. After the apply, asplanned compares role assignments and storage account settings with the plan and fails the run on anything unplanned. Details and known limits: [docs/azure-types.md](docs/azure-types.md).
 
 ```bash
 export ASPLANNED_AZURE_CLIENT_SECRET=...    # the apply identity's secret, or use --github-oidc
